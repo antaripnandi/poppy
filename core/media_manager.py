@@ -62,7 +62,7 @@ class SessionData:
         self, index: int, session_obj, app_id: str, title: str,
         artist: str, album: str, is_playing: bool, thumbnail_bytes: bytes = None,
         position_sec: float = 0.0, duration_sec: float = 0.0,
-        last_updated_ts: float = 0.0, can_seek: bool = False
+        last_updated_ts: float = 0.0, can_seek: bool = False, sampled_at: float | None = None
     ):
         self.index = index
         self.session_obj = session_obj
@@ -77,6 +77,7 @@ class SessionData:
         self.duration_sec = duration_sec
         self.last_updated_ts = last_updated_ts
         self.can_seek = can_seek
+        self.sampled_at = sampled_at
 
     def track_key(self):
         return self.app_id, self.title, self.artist, self.album
@@ -181,6 +182,7 @@ class MediaManager(QObject):
                 dur_sec = 0.0
                 last_up = 0.0
                 can_seek = False
+                sampled_at = None
                 try:
                     timeline = s.get_timeline_properties()
                     if timeline and timeline.end_time and timeline.end_time.total_seconds() > 0:
@@ -189,6 +191,7 @@ class MediaManager(QObject):
                         last_up = timeline.last_updated_time.timestamp() if timeline.last_updated_time else time.time()
                         # GSMTC positions are snapshots as of last_updated_time; extrapolate live time if playing
                         if is_playing and last_up > 0:
+                            sampled_at = time.monotonic()
                             elapsed = max(0.0, time.time() - last_up)
                             pos_sec = min(dur_sec, raw_pos + elapsed)
                         else:
@@ -219,7 +222,8 @@ class MediaManager(QObject):
                     position_sec=pos_sec,
                     duration_sec=dur_sec,
                     last_updated_ts=last_up,
-                    can_seek=can_seek
+                    can_seek=can_seek,
+                    sampled_at=sampled_at,
                 )
                 new_sessions.append(data)
             except Exception:
@@ -315,9 +319,10 @@ class MediaManager(QObject):
                 self._selected_index = index
                 curr = self.sessions[index]
                 self._last_state_hash = self._fingerprint(curr)
-                self.media_changed.emit(curr.to_dict())
+                timeline = self._timeline_for(curr)
+                self.media_changed.emit(dict(curr.to_dict(), position_sec=timeline[0]))
                 self.playback_changed.emit(curr.is_playing)
-                self.timeline_changed.emit(curr.position_sec, curr.duration_sec, curr.is_playing)
+                self.timeline_changed.emit(*timeline)
                 self._publish_sessions()
 
     def _publish_sessions(self):
@@ -349,9 +354,12 @@ class MediaManager(QObject):
 
     def _timeline_for(self, session):
         position = session.position_sec
+        now = time.monotonic()
+        if session.sampled_at is not None and session.is_playing:
+            position = min(session.duration_sec, position + max(0.0, now - session.sampled_at))
         request = self._pending_seek
         if request is not None:
-            age = time.monotonic() - request.started
+            age = now - request.started
             if request.track != session.track_key() or not session.can_seek or age >= 2:
                 self._pending_seek = None
             else:

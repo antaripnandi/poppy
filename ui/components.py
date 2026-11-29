@@ -1207,13 +1207,12 @@ class LyricLineWidget(QFrame):
     """Clean, high-craft lyric row matching native Spotify desktop typography."""
     clicked = Signal(float)
 
-    def __init__(self, time_sec: float, text: str, parent=None):
+    def __init__(self, time_sec: float, text: str, parent=None, *, timed_chunks=()):
         super().__init__(parent)
         self.time_sec = time_sec
         self._raw_text = text
-        self._words = text.split()
-        self._word_spans = self._compute_word_spans(self._words)
-        self._last_word_state = None
+        self._timed_chunks = timed_chunks
+        self._last_timed_state = None
         self._design = current_layout()
         self._is_active = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1246,6 +1245,8 @@ class LyricLineWidget(QFrame):
 
     def apply_design(self, name):
         self._design = name
+        self._last_timed_state = None
+        self._lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._lbl.setText(self._raw_text)
         self.update_style()
         self.updateGeometry()
@@ -1282,67 +1283,30 @@ class LyricLineWidget(QFrame):
             return
         super().keyPressEvent(event)
 
-    @staticmethod
-    def _compute_word_spans(words: list[str]) -> list[tuple[float, float]]:
-        if not words:
-            return []
-        weights = [max(2, len(w)) + 1 for w in words]
-        total = float(sum(weights))
-        spans = []
-        acc = 0.0
-        for weight in weights:
-            start = acc / total
-            acc += weight
-            spans.append((start, acc / total))
-        return spans
-
     def set_active(self, active: bool):
         if self._is_active != active:
             self._is_active = active
-            self._last_word_state = None
+            self._last_timed_state = None
             self.setMinimumHeight(56 if active else 44)
             self._lbl.setFont(self._font_active if active else self._font_inactive)
             self.update_style()
-            if active:
-                self.set_word_progress(0.0)
-            else:
+            if not active:
                 self._lbl.setTextFormat(Qt.TextFormat.PlainText)
                 self._lbl.setText(self._raw_text)
             self.updateGeometry()
 
-    def set_word_progress(self, progress: float):
-        if not self._is_active or not self._words:
+    def update_word_timing(self, position: float):
+        if not self._is_active or not self._timed_chunks:
             return
-        p = max(0.0, min(1.0, progress))
-        w_idx = len(self._words) - 1
-        w_prog = 1.0
-        for i, (s_frac, e_frac) in enumerate(self._word_spans):
-            if p <= e_frac or i == len(self._words) - 1:
-                w_idx = i
-                span = max(1e-4, e_frac - s_frac)
-                w_prog = max(0.0, min(1.0, (p - s_frac) / span))
-                break
-
-        step = min(4, int(w_prog * 5))
-        state = (w_idx, step)
-        if state == self._last_word_state:
+        state = tuple(position >= timestamp for timestamp, _ in self._timed_chunks)
+        if state == self._last_timed_state:
             return
-        self._last_word_state = state
-
-        alphas = (0.60, 0.72, 0.84, 0.94, 1.0)
-        cur_alpha = alphas[step]
-        parts = []
-        for i, word in enumerate(self._words):
-            esc = html.escape(word)
-            if i < w_idx:
-                parts.append(f'<span style="color: #ffffff;">{esc}</span>')
-            elif i == w_idx:
-                parts.append(f'<span style="color: rgba(255, 255, 255, {cur_alpha:.2f});">{esc}</span>')
-            else:
-                parts.append(f'<span style="color: rgba(255, 255, 255, 0.36);">{esc}</span>')
-
+        self._last_timed_state = state
+        ink, muted = ("#202124", "#676b70") if is_light_theme() else ("#ffffff", "#999b9f")
+        parts = [f'<span style="color: {ink if sung else muted};">{html.escape(chunk)}</span>'
+                 for sung, (_, chunk) in zip(state, self._timed_chunks)]
         self._lbl.setTextFormat(Qt.TextFormat.RichText)
-        self._lbl.setText(" ".join(parts))
+        self._lbl.setText("".join(parts))
 
     def update_style(self):
         focus = "QFrame:focus { border: 1px solid rgba(255,255,255,0.65); }"
@@ -1505,7 +1469,6 @@ class SpotifyLyricsWidget(QFrame):
         self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._synced_lines: list[tuple[float, str]] = []
-        self._line_durations: list[float] = []
         self._line_buttons: list[LyricLineWidget] = []
         self._lyric_tab_stop = None
         self._keyboard_reading = False
@@ -1627,29 +1590,19 @@ class SpotifyLyricsWidget(QFrame):
         self.lbl_status.setText(f"No lyrics found for\n{disp}")
         self.content_stack.setCurrentIndex(1)
 
-    def set_synced_lyrics(self, synced_lines: list[tuple[float, str]]):
+    def set_synced_lyrics(self, synced_lines: list[tuple]):
         self._clear_lines()
         self.content_stack.setCurrentIndex(0)
-        self._synced_lines = list(synced_lines)
-        self._line_durations = []
-        for i, (t_sec, text) in enumerate(self._synced_lines):
-            words_count = max(1, len(text.split()))
-            t_next = (
-                self._synced_lines[i + 1][0]
-                if i + 1 < len(self._synced_lines)
-                else t_sec + max(2.0, min(5.5, words_count * 0.42))
-            )
-            gap = max(0.35, t_next - t_sec)
-            vocal_est = max(1.1, min(gap, words_count * 0.48 + 0.4))
-            self._line_durations.append(vocal_est)
+        self._synced_lines = [(start, text) for start, text, *_ in synced_lines]
         self._current_line_idx = -1
 
         vp_h = self.scroll_area.viewport().height()
         half_h = max(60, vp_h // 2) if vp_h > 80 else 100
 
         self._top_spacing_item = self.lines_layout.addSpacing(half_h)
-        for time_sec, text in synced_lines:
-            btn = LyricLineWidget(time_sec, text, self.lines_container)
+        for time_sec, text, *timing in synced_lines:
+            btn = LyricLineWidget(time_sec, text, self.lines_container,
+                                  timed_chunks=timing[0] if timing else ())
             btn.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
             btn.installEventFilter(self)
             btn.clicked.connect(lambda *args, t=time_sec: self.seek_requested.emit(t))
@@ -1698,12 +1651,9 @@ class SpotifyLyricsWidget(QFrame):
         if not self._synced_lines or not self._line_buttons:
             return
 
-        # 0.30s vocal anticipation compensation so highlighting lands squarely on the opening syllable
-        sync_time = pos_sec + 0.30
-
         active_idx = -1
         for i, (t_sec, _) in enumerate(self._synced_lines):
-            if sync_time >= t_sec:
+            if pos_sec >= t_sec:
                 active_idx = i
             else:
                 break
@@ -1725,10 +1675,7 @@ class SpotifyLyricsWidget(QFrame):
                     self._scroll_to_line(active_idx)
 
         if 0 <= active_idx < len(self._line_buttons):
-            line_start = self._synced_lines[active_idx][0]
-            line_dur = self._line_durations[active_idx] if active_idx < len(self._line_durations) else 3.0
-            progress = max(0.0, min(1.0, (sync_time - line_start) / max(0.25, line_dur)))
-            self._line_buttons[active_idx].set_word_progress(progress)
+            self._line_buttons[active_idx].update_word_timing(pos_sec)
 
     def _scroll_to_line(self, idx: int):
         if not self._auto_scroll_enabled or not self.isVisible() or self._keyboard_reading:
@@ -1755,7 +1702,6 @@ class SpotifyLyricsWidget(QFrame):
         self._layout_scroll_timer.stop()
         self._scroll_anim.stop()
         self._synced_lines = []
-        self._line_durations = []
         self._lyric_tab_stop = None
         self._keyboard_reading = False
         self.scroll_area.setFocusPolicy(Qt.FocusPolicy.StrongFocus)

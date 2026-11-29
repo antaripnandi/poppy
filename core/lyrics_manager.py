@@ -22,22 +22,38 @@ from PySide6.QtCore import QObject, Signal, QTimer
 from poppy.core.storage import data_path, write_json, spotify_cookie
 
 
-def parse_lrc(lrc_text: str) -> list[tuple[float, str]]:
-    """Parse LRC timestamped lyrics into sorted (timestamp_seconds, text) tuples."""
+def parse_lrc(lrc_text: str, *, word_timing=False) -> list[tuple]:
+    """Parse sorted lyric lines, optionally preserving enhanced LRC timing chunks."""
     if not lrc_text:
         return []
     lines = []
     tag = re.search(r"\[offset:\s*([+-]?\d+)\s*\]", lrc_text, re.IGNORECASE)
     offset = int(tag.group(1)) / 1000 if tag else 0
     pattern = re.compile(r'\[(\d+):(\d+(?:\.\d+)?)\](.*)')
+    chunk_tag = re.compile(r'<(\d+):(\d+(?:\.\d+)?)>')
     for raw_line in lrc_text.splitlines():
         match = pattern.match(raw_line.strip())
         if match:
             mins = int(match.group(1))
             secs = float(match.group(2))
-            text = re.sub(r'\s+', ' ', re.sub(r'<\d+:\d+(?:\.\d+)?>', '', match.group(3))).strip()
+            raw = match.group(3)
+            text = " ".join(chunk_tag.sub("", raw).split())
             if text:
-                lines.append((max(0.0, mins * 60.0 + secs - offset), text))
+                start = max(0.0, mins * 60.0 + secs - offset)
+                chunks = chunk_tag.split(re.sub(r"\s+", " ", raw).strip()) if word_timing else []
+                if len(chunks) <= 1:
+                    lines.append((start, text))
+                    continue
+                timed = [(start, chunks[0])] if chunks[0] else []
+                for i in range(1, len(chunks), 3):
+                    minute, second, part = chunks[i:i + 3]
+                    if part.strip():
+                        stamp = max(start, int(minute) * 60.0 + float(second) - offset)
+                        timed.append((stamp, part))
+                    elif timed:
+                        timestamp, previous = timed[-1]
+                        timed[-1] = (timestamp, previous + part)
+                lines.append((start, text, tuple(timed)))
     lines.sort(key=lambda x: x[0])
     return lines
 
@@ -152,7 +168,7 @@ class LyricsManager(QObject):
         if cached is not None:
             plain = cached.get("plain", "")
             raw_lrc = cached.get("synced", "")
-            synced = parse_lrc(raw_lrc)
+            synced = parse_lrc(raw_lrc, word_timing=True)
             if plain or synced:
                 self._delivered_key = key
                 self.lyrics_loaded.emit(key, plain, synced)
@@ -238,7 +254,7 @@ class LyricsManager(QObject):
 
             plain = data.get("plainLyrics") or ""
             raw_lrc = data.get("syncedLyrics") or ""
-            synced = parse_lrc(raw_lrc)
+            synced = parse_lrc(raw_lrc, word_timing=True)
 
             if plain or raw_lrc:
                 self._memory_cache[req_key] = {
@@ -546,9 +562,14 @@ class LyricsManager(QObject):
                 if match:
                     scale = duration / match["duration"]
                     lines = []
-                    for timestamp, line in parse_lrc(match["syncedLyrics"]):
+                    def scaled_stamp(timestamp):
                         minutes, seconds = divmod(round(timestamp * scale * 1000), 60000)
-                        lines.append(f"[{minutes:02d}:{seconds / 1000:06.3f}]{line}")
+                        return f"{minutes:02d}:{seconds / 1000:06.3f}"
+
+                    for timestamp, line, *chunks in parse_lrc(match["syncedLyrics"], word_timing=True):
+                        if chunks:
+                            line = "".join(f"<{scaled_stamp(start)}>{part}" for start, part in chunks[0])
+                        lines.append(f"[{scaled_stamp(timestamp)}]{line}")
                     return {**match, "syncedLyrics": "\n".join(lines)}
             except (OSError, ValueError, AttributeError, TypeError):
                 pass

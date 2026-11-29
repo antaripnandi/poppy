@@ -55,7 +55,7 @@ def test_lrc_offset_and_slower_recording_timestamps(qapp, monkeypatch):
         "trackName": "Example",
         "artistName": "Artist",
         "duration": 100,
-        "syncedLyrics": "[offset:+1000]\n[00:11.00]Verse\n[00:21.00]Chorus",
+        "syncedLyrics": "[offset:+1000]\n[00:11.00]<00:11.00>深<00:11.40>夜\n[00:21.00]Chorus",
     }
     manager = LyricsManager()
 
@@ -66,10 +66,13 @@ def test_lrc_offset_and_slower_recording_timestamps(qapp, monkeypatch):
 
     monkeypatch.setattr(manager, "_urlopen", fetch)
     try:
-        assert parse_lrc(original["syncedLyrics"]) == [(10, "Verse"), (20, "Chorus")]
+        assert parse_lrc(original["syncedLyrics"]) == [(10, "深夜"), (20, "Chorus")]
         assert manager._best_match([original], "Example - Slowed", "Artist", duration=100) is None
         result = manager._query_lrclib("Example - Slowed", "Artist", "", duration=125)
-        assert parse_lrc(result["syncedLyrics"]) == [(12.5, "Verse"), (25, "Chorus")]
+        assert parse_lrc(result["syncedLyrics"], word_timing=True) == [
+            (12.5, "深夜", ((12.5, "深"), (13.0, "夜"))),
+            (25, "Chorus"),
+        ]
     finally:
         manager.close()
 
@@ -170,36 +173,58 @@ def test_new_lyrics_center_the_current_line_after_layout(qapp):
 def test_word_by_word_lyrics_highlight_and_timeline_jitter_guard(qapp):
     from poppy.ui.views import MusicTabView
 
-    enhanced = "[00:10.00] <00:10.00> Hello <00:10.50> dark <00:11.00> world"
+    enhanced = "[00:10.00]<00:10.00>Hello <00:10.50>dark <00:12.50>world"
     assert parse_lrc(enhanced) == [(10.0, "Hello dark world")]
 
     widget = SpotifyLyricsWidget()
     widget.set_synced_lyrics([
-        (10.0, "Hello dark world"),
+        *parse_lrc(enhanced, word_timing=True),
         (13.0, "Next line here"),
     ])
+    widget.update_playback_time(9.99)
+    assert widget._current_line_idx == -1
     widget.update_playback_time(10.0)
     row0 = widget._line_buttons[0]
     assert row0._is_active is True
     assert row0._lbl.textFormat() == Qt.TextFormat.RichText
     start_html = row0._lbl.text()
-    assert "Hello" in start_html and "0.36" in start_html
+    assert row0._last_timed_state == (True, False, False)
 
-    widget.update_playback_time(12.2)
+    widget.update_playback_time(10.5)
     end_html = row0._lbl.text()
     assert end_html != start_html
-    assert "color: #ffffff;" in end_html
+    assert row0._last_timed_state == (True, True, False)
+    widget.update_playback_time(12.49)
+    assert row0._lbl.text() == end_html
+    widget.update_playback_time(12.5)
+    assert row0._last_timed_state == (True, True, True)
+    widget.update_playback_time(10.0)
+    assert row0._lbl.text() == start_html
 
     widget.update_playback_time(13.0)
     assert row0._is_active is False
     assert row0._lbl.textFormat() == Qt.TextFormat.PlainText
     assert row0._lbl.text() == "Hello dark world"
+    assert widget._line_buttons[1]._is_active
+    assert widget._line_buttons[1]._lbl.textFormat() == Qt.TextFormat.PlainText
 
     tab = MusicTabView()
     tab.update_timeline(20.0, 120.0, True)
     tab._pos_sec = 20.5
     tab.update_timeline(20.1, 120.0, True)
     assert tab._pos_sec == 20.5
+    tab.update_timeline(21.0, 120.0, True)
+    assert tab._pos_sec == 21.0
+
+
+def test_media_position_includes_time_since_windows_sample(monkeypatch):
+    from poppy.core.media_manager import MediaManager, SessionData
+
+    monkeypatch.setattr("poppy.core.media_manager.time.monotonic", lambda: 105)
+    manager = MediaManager()
+    manager.sessions = [SessionData(0, None, "player", "Track", "Artist", "", True,
+                                    position_sec=20, duration_sec=120, sampled_at=104.5)]
+    assert manager.get_timeline() == (20.5, 120, True)
 
 
 def test_clickable_slider_jump(qapp):

@@ -1188,8 +1188,7 @@ class MusicTabView(QWidget):
             return
         if (was_playing and is_playing and dur_sec > 0 and dur_sec == self._dur_sec
                 and self._pos_sec > 0 and abs(pos_sec - self._pos_sec) < 0.85):
-            if pos_sec > self._pos_sec:
-                self._pos_sec = min(dur_sec, self._pos_sec + (pos_sec - self._pos_sec) * 0.25)
+            self._pos_sec = min(dur_sec, max(pos_sec, self._pos_sec))
         else:
             self._pos_sec = pos_sec if dur_sec > 0 else 0.0
         self._dur_sec = dur_sec
