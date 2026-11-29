@@ -8,7 +8,7 @@ import ast
 import operator as op
 import time
 from PySide6.QtCore import Qt, Signal, QUrl, QMimeData, QTimer, QRect, QEvent
-from PySide6.QtGui import QPixmap, QImage, QColor, QPainter, QPainterPath, QDesktopServices, QFont
+from PySide6.QtGui import QPixmap, QImage, QColor, QPainter, QPainterPath, QDesktopServices, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QLineEdit, QTextEdit, QPushButton,
@@ -1479,14 +1479,10 @@ class TimerPopout(QWidget):
         set_widget_style(surface, "QFrame#timerPopoutSurface { background: #151718; border-radius: 12px; }")
 
         self.readout = QLabel(surface)
-        self.readout.setGeometry(8, 13, 160, 49)
+        self.readout.setGeometry(8, 7, 160, 57)
         self.readout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.readout.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        font = QFont("Consolas")
-        font.setPixelSize(33)
-        font.setWeight(QFont.Weight.Bold)
-        self.readout.setFont(font)
-        set_widget_style(self.readout, "color: #f0f2f2; background: transparent;")
+        self._readout_length = 0
 
         self.close_button = IconButton(Icons.CLOSE, "Close timer popout", surface, size=22, font_size=10, is_fluent=True)
         self.close_button.move(self.width() - 26, 4)
@@ -1501,6 +1497,22 @@ class TimerPopout(QWidget):
         self.skip = IconButton(Icons.NEXT, "Skip focus phase", size=24, font_size=12, is_fluent=True)
         for button in (self.reset, self.toggle, self.skip):
             controls.addWidget(button)
+
+    def set_time(self, text: str):
+        if len(text) != self._readout_length:
+            self._readout_length = len(text)
+            font = QFont("Consolas")
+            font.setWeight(QFont.Weight.Bold)
+            font.setPixelSize(48)
+            advance = QFontMetrics(font).horizontalAdvance(text)
+            size = min(48, max(1, round(48 * self.width() * .76 / max(1, advance))))
+            # Style the font locally so Poppy's application stylesheet cannot
+            # shrink the floating readout to the default UI text size.
+            set_widget_style(self.readout, (
+                f"QLabel {{ font-family: 'Consolas'; font-size: {size}px; font-weight: 700;"
+                " color: #f0f2f2; background: transparent; }"
+            ))
+        self.readout.setText(text)
 
     def set_toggle_action(self, action):
         self.toggle.setText(Icons.PAUSE if action == "Pause" else Icons.PLAY)
@@ -1642,7 +1654,7 @@ class TimerTabView(QWidget):
                               screen.bottom() - self._popout.height() - 23)
         readout = (self.lbl_time, self.countdown.readout, self.stopwatch.readout)[self._popout_mode]
         self._popout.readout.setAccessibleName("Elapsed time" if self._popout_mode == 2 else "Time remaining")
-        self._popout.readout.setText(readout.text())
+        self._popout.set_time(readout.text())
         self._popout.skip.setVisible(self._popout_mode == 0)
         self._popout.set_toggle_action(self._popout_toggle_source().text())
         self._popout.show()
@@ -1650,7 +1662,7 @@ class TimerTabView(QWidget):
 
     def _update_popout(self, mode: int, text: str):
         if self._popout and self._popout.isVisible() and self._popout_mode == mode:
-            self._popout.readout.setText(text)
+            self._popout.set_time(text)
 
     def _popout_toggle_source(self):
         return (self.btn_toggle, self.countdown.toggle, self.stopwatch.toggle)[self._popout_mode]
