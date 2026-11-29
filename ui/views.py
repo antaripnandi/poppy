@@ -824,7 +824,9 @@ class MusicTabView(QWidget):
         metadata_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         metadata_layout.addWidget(self.lbl_title)
         metadata_layout.addWidget(self.lbl_artist)
-        self.identity_layout.addWidget(metadata, 0, alignment=Qt.AlignmentFlag.AlignCenter)
+        # The labels elide to the width supplied by the player, so the wrapper
+        # must fill that width even though neither label claims a width hint.
+        self.identity_layout.addWidget(metadata)
         self.identity_metadata = metadata
         player.insertStretch(1, 1)
         player.insertWidget(2, self.identity)
@@ -1355,6 +1357,7 @@ class BasicTimer(QWidget):
     """An independent stopwatch or countdown driven by monotonic time."""
 
     finished = Signal()
+    readout_changed = Signal(str)
 
     def __init__(self, *, countdown):
         super().__init__()
@@ -1442,7 +1445,49 @@ class BasicTimer(QWidget):
         hours, remainder = divmod(seconds, 3600)
         minutes, seconds = divmod(remainder, 60)
         prefix = f"{hours}:" if hours else ""
-        self.readout.setText(f"{prefix}{minutes:02d}:{seconds:02d}")
+        text = f"{prefix}{minutes:02d}:{seconds:02d}"
+        if text != self.readout.text():
+            self.readout.setText(text)
+            self.readout_changed.emit(text)
+
+
+class TimerPopout(QWidget):
+    """A floating readout driven by the existing timer."""
+
+    def __init__(self, parent):
+        super().__init__(
+            parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self.setWindowTitle("Poppy — Timer")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setFixedSize(152, 64)
+
+        surface = QFrame(self)
+        surface.setObjectName("timerPopoutSurface")
+        surface.setGeometry(self.rect())
+        set_widget_style(surface, "QFrame#timerPopoutSurface { background: #151718; border-radius: 12px; }")
+
+        self.readout = QLabel(surface)
+        self.readout.setGeometry(8, 15, 136, 44)
+        self.readout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.readout.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        font = QFont("Consolas")
+        font.setPixelSize(27)
+        self.readout.setFont(font)
+        set_widget_style(self.readout, "color: #f0f2f2; background: transparent;")
+
+        close_button = IconButton(Icons.CLOSE, "Close timer popout", surface, size=22, font_size=10, is_fluent=True)
+        close_button.move(self.width() - 26, 4)
+        close_button.clicked.connect(self.close)
+
+    def mousePressEvent(self, event):
+        handle = self.windowHandle()
+        if handle and event.button() == Qt.MouseButton.LeftButton and handle.startSystemMove():
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class TimerTabView(QWidget):
@@ -1450,6 +1495,8 @@ class TimerTabView(QWidget):
     def __init__(self, parent=None, accent="#6e9bff"):
         super().__init__(parent)
         self._accent = accent
+        self._popout = None
+        self._popout_mode = 0
         self._init_ui()
 
     def _init_ui(self):
@@ -1468,12 +1515,17 @@ class TimerTabView(QWidget):
                                     " QComboBox:focus { border-color: #a6b0b1; }"
                                     " QComboBox QAbstractItemView { background: #242829; color: #edf0f0; }")
         header.addWidget(self.mode)
+        self.btn_popout = IconButton(Icons.TEAR_OFF, "Pop out timer readout", size=28, font_size=13, is_fluent=True)
+        self.btn_popout.clicked.connect(self._open_popout)
+        header.addWidget(self.btn_popout)
         outer.addLayout(header)
         modes = QStackedWidget()
         self.mode.currentIndexChanged.connect(modes.setCurrentIndex)
         focus = QWidget()
         self.countdown = BasicTimer(countdown=True)
         self.stopwatch = BasicTimer(countdown=False)
+        self.countdown.readout_changed.connect(lambda text: self._update_popout(1, text))
+        self.stopwatch.readout_changed.connect(lambda text: self._update_popout(2, text))
         for page in (focus, self.countdown, self.stopwatch):
             modes.addWidget(page)
         outer.addWidget(modes, 1)
@@ -1540,6 +1592,31 @@ class TimerTabView(QWidget):
 
     def set_accent(self, accent: str):
         self._accent = accent
+
+    def set_focus_time(self, text: str):
+        self.lbl_time.setText(text)
+        self._update_popout(0, text)
+
+    def _open_popout(self):
+        self._popout_mode = self.mode.currentIndex()
+        if self._popout is None:
+            self._popout = TimerPopout(self)
+            screen = self.screen().availableGeometry()
+            self._popout.move(screen.right() - self._popout.width() - 23,
+                              screen.bottom() - self._popout.height() - 23)
+        readout = (self.lbl_time, self.countdown.readout, self.stopwatch.readout)[self._popout_mode]
+        self._popout.readout.setAccessibleName("Elapsed time" if self._popout_mode == 2 else "Time remaining")
+        self._popout.readout.setText(readout.text())
+        self._popout.show()
+        self._popout.raise_()
+
+    def _update_popout(self, mode: int, text: str):
+        if self._popout and self._popout.isVisible() and self._popout_mode == mode:
+            self._popout.readout.setText(text)
+
+    def close_popout(self):
+        if self._popout:
+            self._popout.close()
 
 
 

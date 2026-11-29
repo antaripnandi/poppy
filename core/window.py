@@ -83,6 +83,42 @@ class NotchState(Enum):
     EXPANDED = "expanded"
 
 
+class FloatingTabDialog(QDialog):
+    """A detached tab with a close button and frameless window edges."""
+
+    def __init__(self, name):
+        super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowTitle(f"Poppy — {name}")
+        self.close_button = IconButton(Icons.CLOSE, f"Close {name} window", self,
+                                       size=22, font_size=10, is_fluent=True)
+        self.close_button.clicked.connect(self.close)
+        self.resize(800, 540)
+
+    def resizeEvent(self, event):
+        self.close_button.move(self.width() - 27, 3)
+        super().resizeEvent(event)
+
+    def mousePressEvent(self, event):
+        handle = self.windowHandle()
+        if handle and event.button() == Qt.MouseButton.LeftButton:
+            x, y = event.position().x(), event.position().y()
+            edges = Qt.Edge(0)
+            if x < 6:
+                edges |= Qt.Edge.LeftEdge
+            elif x >= self.width() - 6:
+                edges |= Qt.Edge.RightEdge
+            if y < 6:
+                edges |= Qt.Edge.TopEdge
+            elif y >= self.height() - 6:
+                edges |= Qt.Edge.BottomEdge
+            handled = handle.startSystemResize(edges) if edges else handle.startSystemMove()
+            if handled:
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+
 _gpu_api = None
 _gpu_handle = None
 _gpu_unavailable = False
@@ -1617,13 +1653,10 @@ class DynamicNotchWindow(QWidget):
             return
         names = ["Home", "Music", "Calendar", "Clipboard", "Docs", "Desktops", "Timer", "Shelf", "Notes"]
         tab_name = names[idx] if idx < len(names) else f"Tab {idx}"
-        from PySide6.QtWidgets import QDialog
-        float_win = QDialog(None, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
-        float_win.setWindowTitle(f"Poppy — {tab_name}")
-        float_win.resize(800, 540)
+        float_win = FloatingTabDialog(tab_name)
         set_widget_style(float_win, f"QDialog {{ background-color: {self._theme['bg']}; color: #f1f5f9; }}")
         f_layout = QVBoxLayout(float_win)
-        f_layout.setContentsMargins(12, 12, 12, 12)
+        f_layout.setContentsMargins(12, 26, 12, 12)
 
         placeholder = QWidget()
         placeholder._detached_window = float_win
@@ -1638,6 +1671,7 @@ class DynamicNotchWindow(QWidget):
         self.tab_stack.insertWidget(idx, placeholder)
         self.tab_stack.setCurrentIndex(idx)
         f_layout.addWidget(view)
+        float_win.close_button.raise_()
         float_win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
         def restore_view(result):
@@ -1673,9 +1707,12 @@ class DynamicNotchWindow(QWidget):
             monitor = QGuiApplication.screenAt(dialog.frameGeometry().center()) or monitor
         available = monitor.availableGeometry() if monitor else geometry
         max_width, max_height = available.width() - 24, available.height() - 64
+        margins = dialog.layout().contentsMargins()
+        horizontal = margins.left() + margins.right()
+        vertical = margins.top() + margins.bottom()
         if view in (self.tab_home, self.tab_music):
-            view.fit_height(max_height - 24)
-        minimum = view.minimumSizeHint() + QSize(24, 24)
+            view.fit_height(max_height - vertical)
+        minimum = view.minimumSizeHint() + QSize(horizontal, vertical)
         dialog.setMinimumSize(min(minimum.width(), max_width), min(minimum.height(), max_height))
         dialog.resize(min(max(dialog.width(), minimum.width()), max_width),
                       min(max(dialog.height(), minimum.height()), max_height))
@@ -1687,7 +1724,7 @@ class DynamicNotchWindow(QWidget):
                         min(max(dialog.y(), available.y() + 32), available.bottom() - dialog.height() - 31))
 
     def _on_pomo_time_updated(self, rem_sec, total_sec, fmt_time, progress):
-        self.tab_timer.lbl_time.setText(fmt_time)
+        self.tab_timer.set_focus_time(fmt_time)
         self.tab_timer.ring.set_progress(progress)
 
         if self.pomodoro.is_running:
@@ -3055,6 +3092,7 @@ class DynamicNotchWindow(QWidget):
                 event.ignore()
                 return
         self._shutting_down = True
+        self.tab_timer.close_popout()
         self._sync_outside_click(stop=True)
         self._stop_system_level_controls()
         self.download_watcher.close()
