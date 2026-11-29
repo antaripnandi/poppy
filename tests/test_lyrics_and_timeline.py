@@ -170,6 +170,33 @@ def test_new_lyrics_center_the_current_line_after_layout(qapp):
     assert line.y() - bar.value() + line.height() <= widget.scroll_area.viewport().height()
 
 
+def test_lyrics_start_at_top_then_hold_active_line_at_center(qapp):
+    widget = SpotifyLyricsWidget()
+    widget.resize(460, 320)
+    widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    widget.show()
+    widget.setFocus()
+    widget.set_synced_lyrics([(5.0 + i * 4, f"Lyric line {i}") for i in range(9)])
+    bar = widget.scroll_area.verticalScrollBar()
+
+    def seek(position):
+        widget.update_playback_time(position)
+        qapp.processEvents()
+        widget._scroll_anim.setCurrentTime(widget._scroll_anim.duration())
+
+    seek(0)
+    assert bar.value() == 0
+    assert widget._line_buttons[0].y() <= 8
+    seek(9)
+    assert bar.value() == 0
+    for index in (4, 8):
+        seek(5 + index * 4)
+        midpoint = widget.scroll_area.viewport().height() // 2
+        assert abs(widget._line_buttons[index].geometry().center().y() - bar.value() - midpoint) <= 1
+    seek(0)
+    assert bar.value() == 0
+
+
 def test_word_by_word_lyrics_highlight_and_timeline_jitter_guard(qapp):
     from poppy.ui.views import MusicTabView
 

@@ -1400,7 +1400,6 @@ class SpotifyLyricsWidget(QFrame):
         hdr_row.addStretch()
         layout.addLayout(hdr_row)
         self._hdr_row = hdr_row
-        self._top_spacing_item = None
         self._bottom_spacing_item = None
 
         # Content stack: Page 0 = Lyrics Scroll Area, Page 1 = Placeholder / Status
@@ -1542,12 +1541,8 @@ class SpotifyLyricsWidget(QFrame):
     def _update_padding(self):
         vp_h = self.scroll_area.viewport().height()
         vp_w = self.scroll_area.viewport().width()
-        if vp_h > 80:
-            half_h = max(60, vp_h // 2)
-            if self._top_spacing_item is not None:
-                self._top_spacing_item.changeSize(0, half_h, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-            if self._bottom_spacing_item is not None:
-                self._bottom_spacing_item.changeSize(0, half_h, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        if self._bottom_spacing_item is not None:
+            self._bottom_spacing_item.changeSize(0, vp_h // 2, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         margin_x = max(0, (vp_w - 600) // 2) if vp_w > 640 else 0
         self.lines_layout.setContentsMargins(margin_x, 4, margin_x, 8)
         if hasattr(self, "_hdr_row"):
@@ -1572,7 +1567,7 @@ class SpotifyLyricsWidget(QFrame):
         self._scroll_current_line()
 
     def _scroll_current_line(self):
-        if not self._user_scrolling and 0 <= self._current_line_idx < len(self._line_buttons):
+        if not self._user_scrolling and self._line_buttons:
             self._scroll_to_line(self._current_line_idx)
 
     def set_loading(self, title: str, artist: str):
@@ -1597,10 +1592,6 @@ class SpotifyLyricsWidget(QFrame):
         self._synced_lines = [(start, text) for start, text, *_ in synced_lines]
         self._current_line_idx = -1
 
-        vp_h = self.scroll_area.viewport().height()
-        half_h = max(60, vp_h // 2) if vp_h > 80 else 100
-
-        self._top_spacing_item = self.lines_layout.addSpacing(half_h)
         for index, (time_sec, text, *timing) in enumerate(synced_lines):
             if timing and timing[0]:
                 chunks = timing[0]
@@ -1618,7 +1609,8 @@ class SpotifyLyricsWidget(QFrame):
             self.scroll_area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self._set_lyric_tab_stop(self._line_buttons[0])
 
-        self._bottom_spacing_item = self.lines_layout.addSpacing(half_h)
+        self.lines_layout.addSpacing(self.scroll_area.viewport().height() // 2)
+        self._bottom_spacing_item = self.lines_layout.itemAt(self.lines_layout.count() - 1).spacerItem()
         self.lines_layout.addStretch()
         self._update_padding()
         self._layout_scroll_timer.start(0)
@@ -1693,8 +1685,8 @@ class SpotifyLyricsWidget(QFrame):
                 active.set_active(True)
                 if not self._keyboard_reading:
                     self._set_lyric_tab_stop(active)
-                if not self._user_scrolling:
-                    self._scroll_to_line(active_idx)
+            if not self._user_scrolling:
+                self._layout_scroll_timer.start(0)
 
         if 0 <= active_idx < len(self._line_buttons):
             self._line_buttons[active_idx].update_word_timing(pos_sec)
@@ -1702,12 +1694,14 @@ class SpotifyLyricsWidget(QFrame):
     def _scroll_to_line(self, idx: int):
         if not self._auto_scroll_enabled or not self.isVisible() or self._keyboard_reading:
             return
-        if 0 <= idx < len(self._line_buttons):
-            btn = self._line_buttons[idx]
-            viewport_h = self.scroll_area.viewport().height()
-            target_y = btn.y() - (viewport_h // 2) + (btn.height() // 2)
+        if idx < len(self._line_buttons):
+            self.lines_layout.activate()
+            target_y = 0
             bar = self.scroll_area.verticalScrollBar()
-            target_y = max(0, min(bar.maximum(), target_y))
+            if idx >= 0:
+                btn = self._line_buttons[idx]
+                viewport_h = self.scroll_area.viewport().height()
+                target_y = max(0, min(bar.maximum(), btn.geometry().center().y() - viewport_h // 2))
 
             self._scroll_anim.stop()
             if bar.value() != target_y:
@@ -1719,7 +1713,6 @@ class SpotifyLyricsWidget(QFrame):
                     bar.setValue(target_y)
 
     def _clear_lines(self):
-        self._top_spacing_item = None
         self._bottom_spacing_item = None
         self._layout_scroll_timer.stop()
         self._scroll_anim.stop()
@@ -1736,6 +1729,9 @@ class SpotifyLyricsWidget(QFrame):
             if item.widget():
                 item.widget().hide()
                 item.widget().deleteLater()
+        self._resume_timer.stop()
+        self._user_scrolling = False
+        self.scroll_area.verticalScrollBar().setValue(0)
 
 
 
