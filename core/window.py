@@ -1751,7 +1751,7 @@ class DynamicNotchWindow(QWidget):
         self.tab_timer.btn_phase_short.setChecked(phase == "short_break")
         self.tab_timer.btn_phase_focus.setChecked(phase not in ("short_break", "long_break"))
         btn_text = "Pause" if self.pomodoro.is_running else "Start"
-        self.tab_timer.btn_toggle.setText(btn_text)
+        self.tab_timer.set_focus_toggle_action(btn_text)
         cycles = self.pomodoro.completed_cycles
         self.tab_timer.lbl_streak.setText(f"{cycles} session{'s' if cycles != 1 else ''} completed")
         mins = self.pomodoro.completed_focus_seconds // 60

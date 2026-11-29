@@ -27,6 +27,8 @@ def parse_lrc(lrc_text: str) -> list[tuple[float, str]]:
     if not lrc_text:
         return []
     lines = []
+    tag = re.search(r"\[offset:\s*([+-]?\d+)\s*\]", lrc_text, re.IGNORECASE)
+    offset = int(tag.group(1)) / 1000 if tag else 0
     pattern = re.compile(r'\[(\d+):(\d+(?:\.\d+)?)\](.*)')
     for raw_line in lrc_text.splitlines():
         match = pattern.match(raw_line.strip())
@@ -35,7 +37,7 @@ def parse_lrc(lrc_text: str) -> list[tuple[float, str]]:
             secs = float(match.group(2))
             text = re.sub(r'\s+', ' ', re.sub(r'<\d+:\d+(?:\.\d+)?>', '', match.group(3))).strip()
             if text:
-                lines.append((mins * 60.0 + secs, text))
+                lines.append((max(0.0, mins * 60.0 + secs - offset), text))
     lines.sort(key=lambda x: x[0])
     return lines
 
@@ -47,6 +49,7 @@ class LyricsManager(QObject):
     """
     lyrics_loaded = Signal(str, str, list)  # track_key, plain_lyrics, synced_lines [(time_sec, text), ...]
     lyrics_not_found = Signal(str)          # track_key
+    _SPEED_SUFFIX = re.compile(r"\s*(?:[-–—]\s*|[\[(]\s*)(slowed|sped[ -]up)\s*[\])]?$", re.IGNORECASE)
 
     def __init__(self, config: dict = None, parent=None):
         super().__init__(parent)
@@ -138,6 +141,8 @@ class LyricsManager(QObject):
             cached = self._memory_cache.get(key)
             if not isinstance(cached, dict):
                 cached = None
+            if cached and cached.get("timing_version") != 1 and self._SPEED_SUFFIX.search(request[1]):
+                cached = None
             if cached is None and (self._pending_key == key or key in self._inflight):
                 return
             missed = self._miss_cache.get(key, 0) > time.monotonic()
@@ -201,9 +206,9 @@ class LyricsManager(QObject):
         data = None
         sp_dc = spotify_cookie(self.config.get("media", {})).strip()
         providers = [(lambda: self._query_lrclib(title, artist, album, duration), 6),
-                     (lambda: self._query_netease(title, artist), 4)]
+                     (lambda: self._query_netease(title, artist, duration=duration), 4)]
         if sp_dc:
-            providers.insert(0, (lambda: self._query_spotify(title, artist, sp_dc), 4))
+            providers.insert(0, (lambda: self._query_spotify(title, artist, sp_dc, duration=duration), 4))
         providers.append((lambda: self._query_lyrics_ovh(title, artist), 3))
         for provider, budget in providers:
             if self._closed or self._current_request_key != req_key or not self._request_active():
@@ -238,7 +243,8 @@ class LyricsManager(QObject):
             if plain or raw_lrc:
                 self._memory_cache[req_key] = {
                     "plain": plain,
-                    "synced": raw_lrc
+                    "synced": raw_lrc,
+                    "timing_version": 1,
                 }
                 while len(self._memory_cache) > 128:
                     del self._memory_cache[next(iter(self._memory_cache))]
@@ -308,7 +314,10 @@ class LyricsManager(QObject):
         for record in results if isinstance(results, list) else []:
             if not isinstance(record, dict) or not (record.get("syncedLyrics") or record.get("plainLyrics")):
                 continue
-            name = normalize(cls._clean_title(record.get("trackName") or record.get("name") or ""))
+            candidate_title = cls._clean_title(record.get("trackName") or record.get("name") or "")
+            if not cls._same_speed_variant(title, candidate_title):
+                continue
+            name = normalize(candidate_title)
             actual_artist = normalize(record.get("artistName") or "")
             title_score = SequenceMatcher(None, wanted, name).ratio()
             artist_match = not performer or (actual_artist and (performer in actual_artist or actual_artist in performer))
@@ -318,11 +327,20 @@ class LyricsManager(QObject):
         return max(candidates, key=lambda item: item[:3])[3] if candidates else None
 
     @staticmethod
-    def _duration_matches(record, duration):
-        length = record.get("duration")
-        return not duration or not isinstance(length, (int, float)) or abs(length - duration) <= max(8, duration * 0.05)
+    def _duration_matches(record, duration, *, field="duration", units=1):
+        length = record.get(field)
+        return (not duration or not isinstance(length, (int, float))
+                or abs(length / units - duration) <= max(8, duration * 0.05))
 
-    def _query_spotify(self, title: str, artist: str, sp_dc: str) -> dict | None:
+    @classmethod
+    def _same_speed_variant(cls, requested, candidate):
+        def variant(title):
+            suffix = cls._SPEED_SUFFIX.search(title)
+            return suffix.group(1).casefold().replace("-", " ") if suffix else ""
+
+        return variant(requested) == variant(candidate)
+
+    def _query_spotify(self, title: str, artist: str, sp_dc: str, *, duration=0) -> dict | None:
         """Fetch official synchronized lyrics from Spotify's internal Color Lyrics endpoint."""
         try:
             # 1. Get access token from sp_dc cookie
@@ -343,7 +361,7 @@ class LyricsManager(QObject):
 
             # 2. Search track ID
             q = urllib.parse.quote(f"{clean_title} {clean_artist}")
-            s_url = f"https://api.spotify.com/v1/search?q={q}&type=track&limit=1"
+            s_url = f"https://api.spotify.com/v1/search?q={q}&type=track&limit=5"
             s_req = urllib.request.Request(s_url, headers={
                 "User-Agent": headers["User-Agent"]
             })
@@ -351,9 +369,12 @@ class LyricsManager(QObject):
             with self._urlopen(s_req, timeout=4) as s_res:
                 s_data = json.loads(s_res.read().decode("utf-8"))
                 items = s_data.get("tracks", {}).get("items", [])
-                if not items:
+                track = next((item for item in items
+                              if self._same_speed_variant(clean_title, item.get("name", ""))
+                              and self._duration_matches(item, duration, field="duration_ms", units=1000)), None)
+                if not track:
                     return None
-                track_id = items[0]["id"]
+                track_id = track["id"]
 
             # 3. Query Color Lyrics
             lyr_url = f"https://spclient.wg.spotify.com/color-lyrics/v2/track/{track_id}?format=json&vocalRemoval=false"
@@ -387,7 +408,7 @@ class LyricsManager(QObject):
         except Exception:
             return None
 
-    def _query_netease(self, title: str, artist: str) -> dict | None:
+    def _query_netease(self, title: str, artist: str, *, duration=0) -> dict | None:
         """Fetch synchronized LRC lyrics from NetEase Cloud Music (high quality Romanized text)."""
         clean_title = self._clean_title(title) or title
         clean_artist = re.sub(r'\(.*?\)|\[.*?\]', '', artist).strip() or artist
@@ -411,9 +432,12 @@ class LyricsManager(QObject):
                 with self._urlopen(req, timeout=4) as res:
                     raw = json.loads(res.read().decode("utf-8"))
                     songs = raw.get("result", {}).get("songs", [])
-                    if not songs:
+                    song = next((item for item in songs
+                                 if self._same_speed_variant(clean_title, item.get("name", ""))
+                                 and self._duration_matches(item, duration, units=1000)), None)
+                    if not song:
                         continue
-                    song_id = songs[0]["id"]
+                    song_id = song["id"]
 
                 l_url = f"https://music.163.com/api/song/lyric?id={song_id}&lv=1"
                 l_req = urllib.request.Request(l_url, headers=headers)
@@ -461,7 +485,8 @@ class LyricsManager(QObject):
                 req = urllib.request.Request(url, headers=headers)
                 with self._urlopen(req, timeout=4.0) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                    if data and self._duration_matches(data, duration) and (data.get("syncedLyrics") or data.get("plainLyrics")):
+                    if (data and self._same_speed_variant(clean_title, data.get("trackName") or t)
+                            and self._duration_matches(data, duration) and (data.get("syncedLyrics") or data.get("plainLyrics"))):
                         return data
             except Exception:
                 pass
@@ -501,6 +526,32 @@ class LyricsManager(QObject):
             except Exception:
                 pass
 
+        suffix = self._SPEED_SUFFIX.search(clean_title)
+        if suffix and duration and self._request_active():
+            original = clean_title[:suffix.start()].strip()
+            params = urllib.parse.urlencode({"track_name": original, "artist_name": clean_artist})
+            try:
+                req = urllib.request.Request(f"https://lrclib.net/api/search?{params}", headers=headers)
+                with self._urlopen(req, timeout=4) as resp:
+                    results = json.loads(resp.read().decode("utf-8"))
+                slower = suffix.group(1).casefold() == "slowed"
+                candidates = []
+                for record in results:
+                    length = record.get("duration")
+                    if isinstance(length, (int, float)) and length > 0 and record.get("syncedLyrics"):
+                        ratio = duration / length
+                        if (.65 <= ratio < .97 and not slower) or (1.03 < ratio <= 1.5 and slower):
+                            candidates.append(record)
+                match = self._best_match(candidates, original, clean_artist)
+                if match:
+                    scale = duration / match["duration"]
+                    lines = []
+                    for timestamp, line in parse_lrc(match["syncedLyrics"]):
+                        minutes, seconds = divmod(round(timestamp * scale * 1000), 60000)
+                        lines.append(f"[{minutes:02d}:{seconds / 1000:06.3f}]{line}")
+                    return {**match, "syncedLyrics": "\n".join(lines)}
+            except (OSError, ValueError, AttributeError, TypeError):
+                pass
         return None
 
     def _query_lyrics_ovh(self, title: str, artist: str) -> dict | None:

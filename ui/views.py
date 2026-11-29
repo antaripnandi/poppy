@@ -796,7 +796,7 @@ class MusicTabView(QWidget):
         self._pos_sec = 0.0
         self._dur_sec = 0.0
         self._is_playing = False
-        self._last_tick_ts = time.time()
+        self._last_tick_ts = time.monotonic()
         self._reported_timeline = (0.0, 0.0, False)
         self._track_key = ()
         self._can_seek = False
@@ -840,7 +840,7 @@ class MusicTabView(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         if self._is_playing:
-            self._last_tick_ts = time.time()
+            self._last_tick_ts = time.monotonic()
             self._playback_timer.start()
 
     def hideEvent(self, event):
@@ -1175,7 +1175,7 @@ class MusicTabView(QWidget):
         was_playing = self._is_playing
         self._reported_timeline = (pos_sec, dur_sec, is_playing)
         self._is_playing = is_playing
-        self._last_tick_ts = time.time()
+        self._last_tick_ts = time.monotonic()
         seekable = dur_sec > 0 and self._can_seek
         if is_playing and self.isVisible():
             if not self._playback_timer.isActive():
@@ -1201,7 +1201,7 @@ class MusicTabView(QWidget):
 
     def _on_local_playback_tick(self):
         if self._is_playing and self._dur_sec > 0 and not self.scrubber.isSliderDown():
-            now = time.time()
+            now = time.monotonic()
             delta = now - self._last_tick_ts
             self._last_tick_ts = now
             prev_sec = round(self._pos_sec)
@@ -1213,7 +1213,7 @@ class MusicTabView(QWidget):
 
     def set_playback_state(self, is_playing: bool):
         self._is_playing = is_playing
-        self._last_tick_ts = time.time()
+        self._last_tick_ts = time.monotonic()
         self.btn_play.setText(Icons.PAUSE if is_playing else Icons.PLAY)
         self.btn_play.setAccessibleName("Pause" if is_playing else "Play")
         self.btn_play.setToolTip("Pause" if is_playing else "Play")
@@ -1232,6 +1232,7 @@ class MusicTabView(QWidget):
         self._rendered_lyrics_signature = signature
         if synced_lines:
             self.lyrics_widget.set_synced_lyrics(synced_lines)
+            self.lyrics_widget.update_playback_time(self._pos_sec)
         elif plain_lyrics:
             self.lyrics_widget.set_plain_lyrics(plain_lyrics)
         else:
@@ -1358,6 +1359,7 @@ class BasicTimer(QWidget):
 
     finished = Signal()
     readout_changed = Signal(str)
+    toggle_action_changed = Signal(str)
 
     def __init__(self, *, countdown):
         super().__init__()
@@ -1409,7 +1411,7 @@ class BasicTimer(QWidget):
                 self._elapsed = 0.0
             self._started = now
             self.duration.setEnabled(False)
-            self.toggle.setText("Pause")
+            self._set_toggle_action("Pause")
             self._ticker.start()
         else:
             self._update_time()
@@ -1418,14 +1420,14 @@ class BasicTimer(QWidget):
             self._elapsed += now - self._started
             self._started = None
             self._ticker.stop()
-            self.toggle.setText("Resume")
+            self._set_toggle_action("Resume")
         self._update_time()
 
     def _reset(self):
         self._started = None
         self._elapsed = 0.0
         self._ticker.stop()
-        self.toggle.setText("Start")
+        self._set_toggle_action("Start")
         self.duration.setEnabled(True)
         self._update_time()
 
@@ -1439,7 +1441,7 @@ class BasicTimer(QWidget):
                 self._started = None
                 self._elapsed = limit
                 self._ticker.stop()
-                self.toggle.setText("Start")
+                self._set_toggle_action("Start")
                 self.duration.setEnabled(True)
                 self.finished.emit()
         hours, remainder = divmod(seconds, 3600)
@@ -1449,6 +1451,11 @@ class BasicTimer(QWidget):
         if text != self.readout.text():
             self.readout.setText(text)
             self.readout_changed.emit(text)
+
+    def _set_toggle_action(self, action):
+        if self.toggle.text() != action:
+            self.toggle.setText(action)
+            self.toggle_action_changed.emit(action)
 
 
 class TimerPopout(QWidget):
@@ -1462,7 +1469,7 @@ class TimerPopout(QWidget):
         self.setWindowTitle("Poppy — Timer")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setFixedSize(152, 64)
+        self.setFixedSize(176, 96)
 
         surface = QFrame(self)
         surface.setObjectName("timerPopoutSurface")
@@ -1470,17 +1477,33 @@ class TimerPopout(QWidget):
         set_widget_style(surface, "QFrame#timerPopoutSurface { background: #151718; border-radius: 12px; }")
 
         self.readout = QLabel(surface)
-        self.readout.setGeometry(8, 15, 136, 44)
+        self.readout.setGeometry(8, 13, 160, 49)
         self.readout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.readout.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         font = QFont("Consolas")
-        font.setPixelSize(27)
+        font.setPixelSize(33)
+        font.setWeight(QFont.Weight.Bold)
         self.readout.setFont(font)
         set_widget_style(self.readout, "color: #f0f2f2; background: transparent;")
 
-        close_button = IconButton(Icons.CLOSE, "Close timer popout", surface, size=22, font_size=10, is_fluent=True)
-        close_button.move(self.width() - 26, 4)
-        close_button.clicked.connect(self.close)
+        self.close_button = IconButton(Icons.CLOSE, "Close timer popout", surface, size=22, font_size=10, is_fluent=True)
+        self.close_button.move(self.width() - 26, 4)
+        self.close_button.clicked.connect(self.close)
+
+        controls = QHBoxLayout(surface)
+        controls.setContentsMargins(8, 0, 8, 8)
+        controls.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+        controls.setSpacing(8)
+        self.reset = IconButton(Icons.REFRESH, "Reset timer", size=24, font_size=12, is_fluent=True)
+        self.toggle = IconButton(Icons.PLAY, "Start timer", size=24, font_size=12, is_fluent=True)
+        self.skip = IconButton(Icons.NEXT, "Skip focus phase", size=24, font_size=12, is_fluent=True)
+        for button in (self.reset, self.toggle, self.skip):
+            controls.addWidget(button)
+
+    def set_toggle_action(self, action):
+        self.toggle.setText(Icons.PAUSE if action == "Pause" else Icons.PLAY)
+        self.toggle.setToolTip(f"{action} timer")
+        self.toggle.setAccessibleName(f"{action} timer")
 
     def mousePressEvent(self, event):
         handle = self.windowHandle()
@@ -1526,6 +1549,8 @@ class TimerTabView(QWidget):
         self.stopwatch = BasicTimer(countdown=False)
         self.countdown.readout_changed.connect(lambda text: self._update_popout(1, text))
         self.stopwatch.readout_changed.connect(lambda text: self._update_popout(2, text))
+        self.countdown.toggle_action_changed.connect(lambda action: self._sync_popout_toggle(1, action))
+        self.stopwatch.toggle_action_changed.connect(lambda action: self._sync_popout_toggle(2, action))
         for page in (focus, self.countdown, self.stopwatch):
             modes.addWidget(page)
         outer.addWidget(modes, 1)
@@ -1597,22 +1622,40 @@ class TimerTabView(QWidget):
         self.lbl_time.setText(text)
         self._update_popout(0, text)
 
+    def set_focus_toggle_action(self, action: str):
+        self.btn_toggle.setText(action)
+        self._sync_popout_toggle(0, action)
+
     def _open_popout(self):
         self._popout_mode = self.mode.currentIndex()
         if self._popout is None:
             self._popout = TimerPopout(self)
+            self._popout.toggle.clicked.connect(lambda: self._popout_toggle_source().click())
+            self._popout.reset.clicked.connect(lambda: (
+                self.btn_reset, self.countdown.reset, self.stopwatch.reset
+            )[self._popout_mode].click())
+            self._popout.skip.clicked.connect(self.btn_skip.click)
             screen = self.screen().availableGeometry()
             self._popout.move(screen.right() - self._popout.width() - 23,
                               screen.bottom() - self._popout.height() - 23)
         readout = (self.lbl_time, self.countdown.readout, self.stopwatch.readout)[self._popout_mode]
         self._popout.readout.setAccessibleName("Elapsed time" if self._popout_mode == 2 else "Time remaining")
         self._popout.readout.setText(readout.text())
+        self._popout.skip.setVisible(self._popout_mode == 0)
+        self._popout.set_toggle_action(self._popout_toggle_source().text())
         self._popout.show()
         self._popout.raise_()
 
     def _update_popout(self, mode: int, text: str):
         if self._popout and self._popout.isVisible() and self._popout_mode == mode:
             self._popout.readout.setText(text)
+
+    def _popout_toggle_source(self):
+        return (self.btn_toggle, self.countdown.toggle, self.stopwatch.toggle)[self._popout_mode]
+
+    def _sync_popout_toggle(self, mode: int, action: str):
+        if self._popout and self._popout_mode == mode:
+            self._popout.set_toggle_action(action)
 
     def close_popout(self):
         if self._popout:

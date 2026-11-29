@@ -46,6 +46,34 @@ def test_parse_lrc_unsorted_and_empty():
     assert parsed[1] == (60.0, "Second line")
 
 
+def test_lrc_offset_and_slower_recording_timestamps(qapp, monkeypatch):
+    import io
+    import json
+    from urllib.parse import parse_qs, urlsplit
+
+    original = {
+        "trackName": "Example",
+        "artistName": "Artist",
+        "duration": 100,
+        "syncedLyrics": "[offset:+1000]\n[00:11.00]Verse\n[00:21.00]Chorus",
+    }
+    manager = LyricsManager()
+
+    def fetch(request, timeout):
+        query = parse_qs(urlsplit(request.full_url).query)
+        records = [original] if query.get("track_name") == ["Example"] else []
+        return io.BytesIO(json.dumps(records).encode())
+
+    monkeypatch.setattr(manager, "_urlopen", fetch)
+    try:
+        assert parse_lrc(original["syncedLyrics"]) == [(10, "Verse"), (20, "Chorus")]
+        assert manager._best_match([original], "Example - Slowed", "Artist", duration=100) is None
+        result = manager._query_lrclib("Example - Slowed", "Artist", "", duration=125)
+        assert parse_lrc(result["syncedLyrics"]) == [(12.5, "Verse"), (25, "Chorus")]
+    finally:
+        manager.close()
+
+
 def test_synced_lyrics_keyboard_seek_and_tab_exit(qapp):
     from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
 

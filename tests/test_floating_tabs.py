@@ -60,7 +60,11 @@ def test_timer_readout_popout_uses_live_modes_without_detaching_the_tab(window, 
     assert popout.isVisible()
     assert popout.windowFlags() & Qt.WindowType.FramelessWindowHint
     assert timer.window() is window
-    assert len(popout.findChildren(QPushButton)) == 1
+    assert popout.skip.isVisible()
+    popout.toggle.click()
+    assert window.pomodoro.is_running and popout.toggle.accessibleName() == "Pause timer"
+    timer.btn_toggle.click()
+    assert not window.pomodoro.is_running and popout.toggle.accessibleName() == "Start timer"
     window._on_pomo_time_updated(89, 120, "01:29", .25)
     assert popout.readout.text() == "01:29"
 
@@ -71,15 +75,23 @@ def test_timer_readout_popout_uses_live_modes_without_detaching_the_tab(window, 
         timer.mode.setCurrentIndex(index)
         timer.btn_popout.click()
         assert timer._popout is popout
+        assert popout.skip.isHidden()
         window._switch_to_tab_by_name("Home", animate=False)
+        popout.toggle.click()
+        assert mode.toggle.text() == "Pause" and popout.toggle.accessibleName() == "Pause timer"
+        popout.toggle.click()
+        assert mode.toggle.text() == "Resume" and popout.toggle.accessibleName() == "Resume timer"
         mode._elapsed = value
         mode._update_time()
         assert popout.isVisible() and popout.readout.text() == expected
         window._switch_to_tab_by_name("Timer", animate=False)
 
-    popout.findChild(QPushButton).click()
+    popout.close_button.click()
     assert not popout.isVisible()
     assert timer.stopwatch.readout.text() == "1:01:40"
+    timer.btn_popout.click()
+    popout.reset.click()
+    assert timer.stopwatch.readout.text() == popout.readout.text() == "00:00"
 
 
 def test_floating_music_keeps_lyrics_and_notes_survive_round_trip(window, audit_app, monkeypatch):
