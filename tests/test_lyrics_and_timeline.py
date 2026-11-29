@@ -205,8 +205,12 @@ def test_word_by_word_lyrics_highlight_and_timeline_jitter_guard(qapp):
     assert row0._is_active is False
     assert row0._lbl.textFormat() == Qt.TextFormat.PlainText
     assert row0._lbl.text() == "Hello dark world"
-    assert widget._line_buttons[1]._is_active
-    assert widget._line_buttons[1]._lbl.textFormat() == Qt.TextFormat.PlainText
+    row1 = widget._line_buttons[1]
+    assert row1._is_active
+    assert row1._lbl.textFormat() == Qt.TextFormat.RichText
+    assert row1._last_timed_state == (True, False, False)
+    widget.update_playback_time(14.5)
+    assert row1._last_timed_state == (True, True, True)
 
     tab = MusicTabView()
     tab.update_timeline(20.0, 120.0, True)
@@ -215,6 +219,18 @@ def test_word_by_word_lyrics_highlight_and_timeline_jitter_guard(qapp):
     assert tab._pos_sec == 20.5
     tab.update_timeline(21.0, 120.0, True)
     assert tab._pos_sec == 21.0
+
+
+def test_estimated_words_finish_before_next_line_or_instrumental_break(qapp):
+    widget = SpotifyLyricsWidget()
+    widget.set_synced_lyrics([(5.0, "One two three"), (5.6, "Short line"), (30.0, "Last line")])
+    widget.update_playback_time(5.4)
+    assert widget._line_buttons[0]._last_timed_state == (True, True, True)
+    widget.update_playback_time(6.3)
+    assert widget._line_buttons[1]._last_timed_state == (True, True)
+    widget.set_plain_lyrics("A line without timing")
+    widget.update_playback_time(30.0)
+    assert widget._line_buttons == []
 
 
 def test_media_position_includes_time_since_windows_sample(monkeypatch):

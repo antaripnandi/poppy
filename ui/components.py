@@ -6,6 +6,7 @@ Faithfully recreating NotchX's design system (home-v2, now-playing-v2, pill-v2).
 
 import html
 import os
+import re
 from functools import lru_cache
 from PySide6.QtCore import (
     Qt, QRect, QRectF, QSize, QTimer, QPoint, QUrl, QMimeData, Signal, QPropertyAnimation, QVariantAnimation, QEasingCurve, QEvent, Property
@@ -1600,9 +1601,14 @@ class SpotifyLyricsWidget(QFrame):
         half_h = max(60, vp_h // 2) if vp_h > 80 else 100
 
         self._top_spacing_item = self.lines_layout.addSpacing(half_h)
-        for time_sec, text, *timing in synced_lines:
+        for index, (time_sec, text, *timing) in enumerate(synced_lines):
+            if timing and timing[0]:
+                chunks = timing[0]
+            else:
+                next_cue = self._synced_lines[index + 1][0] if index + 1 < len(self._synced_lines) else None
+                chunks = self._estimate_word_cues(time_sec, text, next_cue)
             btn = LyricLineWidget(time_sec, text, self.lines_container,
-                                  timed_chunks=timing[0] if timing else ())
+                                  timed_chunks=chunks)
             btn.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
             btn.installEventFilter(self)
             btn.clicked.connect(lambda *args, t=time_sec: self.seek_requested.emit(t))
@@ -1616,6 +1622,22 @@ class SpotifyLyricsWidget(QFrame):
         self.lines_layout.addStretch()
         self._update_padding()
         self._layout_scroll_timer.start(0)
+
+    @staticmethod
+    def _estimate_word_cues(start: float, text: str, next_cue: float | None):
+        words = re.findall(r"\S+\s*", text)
+        # Cap the estimate so an instrumental gap doesn't stretch out a short line.
+        duration = max(1.0, min(7.0, len(words) * .45))
+        if next_cue is not None:
+            duration = min(duration, max(0.0, next_cue - start))
+        weights = [max(2, min(10, len(word.strip()))) for word in words]
+        total = sum(weights)
+        elapsed = 0
+        cues = []
+        for word, weight in zip(words, weights):
+            cues.append((start + duration * elapsed / total, word))
+            elapsed += weight
+        return tuple(cues)
 
     def set_plain_lyrics(self, plain_text: str):
         self._clear_lines()
