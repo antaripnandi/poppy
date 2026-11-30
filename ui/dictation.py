@@ -578,6 +578,9 @@ class DictationController(QObject):
         self._start_capture()
 
     def _start_capture(self, *, hold=False, editing=False):
+        actions = getattr(self._notch, "action_controller", None)
+        if actions is not None and actions.recording:
+            return
         if self._retry_review and self._phase == "processing":
             self.cancel()
         if self._phase or not self.available:
@@ -638,6 +641,10 @@ class DictationController(QObject):
     @property
     def available(self):
         return bool(self._keys.get("groq") or self._keys.get("gemini"))
+
+    @property
+    def recording(self):
+        return self._mic is not None
 
     @staticmethod
     def _local_editor():

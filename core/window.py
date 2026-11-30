@@ -47,6 +47,7 @@ from poppy.ui.extended_views import (
 from poppy.ui.sticky_note import FloatingStickyNote, FloatingStickyImage
 from poppy.ui.settings_window import SettingsWindow
 from poppy.ui.app_mixer import AppMixerMenu
+from poppy.ui.actions import ActionController
 from poppy.ui.dictation import DictationController
 from poppy.ui.download_activity import DownloadActivityMenu
 from poppy.ui.drawer_tools import DrawerToolButton
@@ -203,6 +204,8 @@ class DynamicNotchWindow(QWidget):
         self._app_mixer = None
         self.spotify_playback = SpotifyPlayback(self)
         self.dictation = DictationController(self)
+        self.action_controller = ActionController(
+            self, lambda tab: self._transition_to(NotchState.EXPANDED, target_tab=tab))
         rpc_cfg = self.config.get("discord_rpc", {})
         self.discord_rpc = DiscordRPCManager(config=rpc_cfg, parent=self)
         self.audio_ctrl = SystemAudioController()
@@ -771,6 +774,11 @@ class DynamicNotchWindow(QWidget):
         set_widget_style(commands, "QPushButton { background: transparent; border: none; color: #a7adab; padding: 4px 7px; } QPushButton:hover { color: #edf1f0; } QPushButton:focus { border: 1px solid #a7adab; }")
         commands.clicked.connect(self.open_commands)
         tools.addWidget(commands)
+        actions = QPushButton("Actions")
+        actions.setToolTip("Speak or type a Poppy command")
+        set_widget_style(actions, "QPushButton { background: transparent; border: none; color: #a7adab; padding: 4px 7px; } QPushButton:hover { color: #edf1f0; } QPushButton:focus { border: 1px solid #a7adab; }")
+        actions.clicked.connect(self.action_controller.open)
+        tools.addWidget(actions)
         tools.addStretch()
         for name, icon, title, callback, toggle in window_tools:
             button = DrawerToolButton(icon, title, toggle=toggle, parent=self.view_expanded)
@@ -1126,8 +1134,14 @@ class DynamicNotchWindow(QWidget):
     def nativeEvent(self, event_type, message):
         if event_type == b"windows_generic_MSG":
             msg = wintypes.MSG.from_address(int(message))
-            if msg.message == 0x0312 and hasattr(self, "dictation") and self.dictation.handle_shortcut(msg.wParam):  # WM_HOTKEY
-                return True, 0
+            if msg.message == 0x0312:  # WM_HOTKEY
+                if hasattr(self, "action_controller") and self.action_controller.handle_shortcut(msg.wParam):
+                    return True, 0
+                if hasattr(self, "dictation") and self.dictation.handle_shortcut(msg.wParam):
+                    return True, 0
+            if hasattr(self, "action_controller") and ((msg.message == 0x02B1 and msg.wParam == 7)  # WTS_SESSION_LOCK
+                                                        or (msg.message == 0x0218 and msg.wParam == 4)):  # PBT_APMSUSPEND
+                self.action_controller.reset()
             if msg.message == WM_INPUT:
                 if self._outside_click_registered and is_mouse_press(msg.lParam):
                     position = QCursor.pos()
@@ -1377,7 +1391,8 @@ class DynamicNotchWindow(QWidget):
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.resize(480, 360)
         actions = [
-            ("Settings", self.open_settings), ("Start or pause focus timer", self.pomodoro.toggle),
+            ("Poppy Actions", self.action_controller.open), ("Settings", self.open_settings),
+            ("Start or pause focus timer", self.pomodoro.toggle),
             ("Voice typing settings", lambda: self.open_settings("Voice typing")),
             ("New floating note", lambda: self._tear_off_sticky_note("")),
             ("Open calculator", self._trigger_quick_search),
@@ -2132,6 +2147,7 @@ class DynamicNotchWindow(QWidget):
         note.editor.setFocus()
         self._floating_notes.append(note)
         note.closed.connect(lambda n: self._floating_notes.remove(n) if n in self._floating_notes else None)
+        return note
 
     def _open_saved_note(self, note_id: str):
         for note in self._floating_notes:
@@ -2356,7 +2372,9 @@ class DynamicNotchWindow(QWidget):
         self.settings_applied.emit()
 
     def _apply_optional_features(self):
-        self.dictation.configure(self.config.get("dictation", {}))
+        dictation_config = self.config.get("dictation", {})
+        self.dictation.configure(dictation_config)
+        self.action_controller.configure(dictation_config if isinstance(dictation_config, dict) else {})
         mixer_enabled = self.config.get("mixer", {}).get("enabled", True)
         self.tab_home.btn_app_mixer.setVisible(mixer_enabled)
         self.btn_peek_app_mixer.setVisible(mixer_enabled)
@@ -3106,6 +3124,7 @@ class DynamicNotchWindow(QWidget):
         self.screentime.close()
         self.lyrics_manager.close()
         self.spotify_playback.close()
+        self.action_controller.close()
         self.dictation.close()
         self.media_manager.stop()
         self.bright_ctrl.close()

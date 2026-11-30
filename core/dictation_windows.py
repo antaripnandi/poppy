@@ -16,6 +16,7 @@ HOTKEY = 0x5041
 CANCEL_HOTKEY = 0x5042
 HOLD_HOTKEY = 0x5043
 EDIT_HOTKEY = 0x5044
+ACTION_HOTKEY = 0x5045
 CONTEXT_LIMIT = 200
 SELECTION_LIMIT = 4000
 _RATE = 16000
@@ -208,7 +209,10 @@ def unregister_shortcuts(hwnd):
 
 
 def register_extra_shortcut(hwnd, shortcut):
-    modifiers, key = {HOLD_HOTKEY: (0x4003, 0x20), EDIT_HOTKEY: (0x4007, ord("E"))}[shortcut]
+    modifiers, key = {
+        HOLD_HOTKEY: (0x4003, 0x20), EDIT_HOTKEY: (0x4007, ord("E")),
+        ACTION_HOTKEY: (0x4003, ord("A")),
+    }[shortcut]
     return bool(_user32().RegisterHotKey(hwnd, shortcut, modifiers, key))
 
 
@@ -216,8 +220,8 @@ def unregister_extra_shortcut(hwnd, shortcut):
     _user32().UnregisterHotKey(hwnd, shortcut)
 
 
-def hold_shortcut_down():
-    return all(_user32().GetAsyncKeyState(key) < 0 for key in (0x11, 0x12, 0x20))
+def hold_shortcut_down(key=0x20):
+    return all(_user32().GetAsyncKeyState(code) < 0 for code in (0x11, 0x12, key))
 
 
 def _focused_window():

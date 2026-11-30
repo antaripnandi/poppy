@@ -446,7 +446,8 @@ class DictationApi(QObject):
 
     def start(self, audio, *, cleanup, vocabulary, snippets, style, preview=False,
               language_mode="auto", romanize=False, live_text="", preview_reference="", selection="", context="",
-              recovery_draft="", confirmed_prefix="", stopped_at=None, manual_retry=False, language_reference=""):
+              recovery_draft="", confirmed_prefix="", stopped_at=None, manual_retry=False, language_reference="",
+              action_provider=None):
         self.cancel()
         self._audio = audio
         self._confirmed_prefix = confirmed_prefix
@@ -494,6 +495,9 @@ class DictationApi(QObject):
             self._queue = [first, second] if live_text else [first, _TRANSCRIPTION[0], second, _TRANSCRIPTION[1]]
         else:
             self._queue = list(_TRANSCRIPTION)
+        if action_provider:
+            self._attempt_limit = 1
+            self._queue = [_GEMINI_MULTILINGUAL if action_provider == "gemini" else _TRANSCRIPTION[0]]
         phase = "Transcribing"
         if language_reference:
             phase = "Checking languages"
@@ -501,6 +505,11 @@ class DictationApi(QObject):
             phase = "Checking transcript" if preview_reference or not self._audio_prompt else "Checking languages"
         self.phase_changed.emit(phase)
         self._next()
+
+    def transcribe_action(self, audio, provider, stopped_at):
+        """Recognize one complete command with one request to the chosen provider."""
+        self.start(audio, cleanup=False, vocabulary=[], snippets={}, style="natural",
+                   language_mode="mixed", stopped_at=stopped_at, action_provider=provider)
 
     def finish_transcript(self, text, *, cleanup, vocabulary, snippets, style, selection="", context="",
                           romanize=False, language_mode="auto", stopped_at=None, short_take=True):

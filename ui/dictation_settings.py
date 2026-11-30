@@ -36,6 +36,8 @@ class DictationSettings(QWidget):
         layout.addWidget(SettingRow("Hold to talk", "Hold Ctrl+Alt+Space to record. Release to finish.", self.hold_to_talk))
         self.voice_editing = ToggleSwitch()
         layout.addWidget(SettingRow("Edit Mode", "Select text and press Ctrl+Alt+Shift+E. Repeat to finish.", self.voice_editing))
+        self.actions_shortcut = ToggleSwitch()
+        layout.addWidget(SettingRow("Actions shortcut", "Hold Ctrl+Alt+A to speak a command to Poppy.", self.actions_shortcut))
         self.shortcut = QLabel()
         self.shortcut.setTextFormat(Qt.TextFormat.PlainText)
         set_widget_style(self.shortcut, "color: #9ca3a5; font-size: 11px;")
@@ -267,6 +269,7 @@ class DictationSettings(QWidget):
         self.enabled.setChecked(config.get("enabled", False))
         self.hold_to_talk.setChecked(config.get("hold_to_talk", True))
         self.voice_editing.setChecked(config.get("voice_editing", True))
+        self.actions_shortcut.setChecked(config.get("actions_shortcut", False))
         self.continuation_context.setChecked(config.get("continuation_context", False))
         self.cleanup.setChecked(config.get("cleanup", True))
         self.auto_paste.setChecked(config.get("auto_paste", True))
@@ -299,6 +302,7 @@ class DictationSettings(QWidget):
             "enabled": self.enabled.isChecked(),
             "hold_to_talk": self.hold_to_talk.isChecked(),
             "voice_editing": self.voice_editing.isChecked(),
+            "actions_shortcut": self.actions_shortcut.isChecked(),
             "continuation_context": self.continuation_context.isChecked(),
             "cleanup": self.cleanup.isChecked(),
             "auto_paste": self.auto_paste.isChecked(),

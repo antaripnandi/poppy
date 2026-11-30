@@ -1,0 +1,452 @@
+"""A separate command panel and short, user-started voice turns."""
+
+import time
+
+from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit,
+    QPushButton, QTextEdit, QVBoxLayout,
+)
+
+from poppy.core import dictation_windows as native
+from poppy.core.actions import MAX_NOTE_LENGTH, parse_action
+from poppy.core.dictation_api import DictationApi, SPEECH_LANGUAGES, read_keys
+from poppy.core.dictation_live import GeminiLiveDictation
+from poppy.core.pomodoro import PomoState
+from poppy.ui.components import IconButton
+from poppy.ui.icons import Icons
+from poppy.ui.theme import set_widget_style
+
+
+_RECORD_SECONDS = 12
+_STOP_MS = 6000
+_LIVE_STOP_MS = 1500
+_PROVIDERS = {"gemini": "Gemini", "groq": "Groq"}
+
+
+class ActionPanel(QDialog):
+    def __init__(self, controller, parent):
+        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowTitle("Poppy Actions")
+        self.setFixedWidth(350)
+        self.setAccessibleName("Poppy Actions")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 14)
+        layout.setSpacing(9)
+
+        header = QHBoxLayout()
+        title = QLabel("Poppy Actions")
+        set_widget_style(title, "font-size: 15px; font-weight: 600;")
+        header.addWidget(title)
+        header.addStretch()
+        close = IconButton(Icons.CLOSE, "Close Poppy Actions", self, size=24, font_size=10, is_fluent=True)
+        close.clicked.connect(self.reject)
+        header.addWidget(close)
+        layout.addLayout(header)
+
+        row = QHBoxLayout()
+        self.command = QLineEdit()
+        self.command.setAccessibleName("Command")
+        self.command.setPlaceholderText("Open Music")
+        self.command.setMaxLength(MAX_NOTE_LENGTH + 32)
+        self.command.returnPressed.connect(lambda: controller.submit(self.command.text()))
+        row.addWidget(self.command, 1)
+        self.mic = QPushButton("Speak")
+        self.mic.clicked.connect(controller.toggle_voice)
+        row.addWidget(self.mic)
+        layout.addLayout(row)
+
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.draft = QTextEdit()
+        self.draft.setAcceptRichText(False)
+        self.draft.setAccessibleName("Note draft")
+        self.draft.setFixedHeight(82)
+        layout.addWidget(self.draft)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.cancel = QPushButton("Cancel")
+        self.cancel.clicked.connect(controller.reset)
+        self.confirm = QPushButton()
+        self.confirm.clicked.connect(controller.confirm)
+        for button in (self.mic, self.cancel, self.confirm):
+            button.setAutoDefault(False)
+        buttons.addWidget(self.cancel)
+        buttons.addWidget(self.confirm)
+        layout.addLayout(buttons)
+
+    def show_below(self, anchor, *, activate):
+        if not self.isVisible():
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not activate)
+            display = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
+            if display:
+                bounds = display.availableGeometry()
+                x = max(bounds.left(), min(anchor.x() - self.width() // 2, bounds.right() + 1 - self.width()))
+                self.move(x, bounds.top() + 38)
+            self.show()
+        if activate:
+            self.raise_()
+            self.activateWindow()
+            self.command.setFocus()
+
+
+class ActionController(QObject):
+    def __init__(self, notch, open_tab):
+        super().__init__(notch)
+        self._notch = notch
+        self._open_tab = open_tab
+        self._panel = None
+        self._config = None
+        self._keys = {}
+        self._provider = ""
+        self._session_hwnd = None
+        self._shortcut = False
+        self._mic = None
+        self._live = None
+        self._api = None
+        self._audio = bytearray()
+        self._turn = 0
+        self._phase = ""
+        self._pending = None
+        self._poll = QTimer(self, interval=40)
+        self._poll.timeout.connect(self._sample)
+        self._timeout = QTimer(self, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
+        self._timeout.timeout.connect(self._expired)
+
+    @property
+    def recording(self):
+        return self._mic is not None
+
+    def configure(self, config):
+        if config == self._config:
+            return
+        self.reset()
+        self._config = dict(config)
+        self._keys = read_keys(config) if config.get("protected_keys") and QApplication.platformName() == "windows" else {}
+        self._provider = next((name for name in _PROVIDERS if self._keys.get(name)), "")
+        if QApplication.platformName() == "windows" and self._session_hwnd is None:
+            import win32ts
+            from pywintypes import error
+
+            hwnd = int(self._notch.winId())
+            try:
+                win32ts.WTSRegisterSessionNotification(hwnd, win32ts.NOTIFY_FOR_THIS_SESSION)
+                self._session_hwnd = hwnd
+            except error:
+                pass
+        if self._shortcut and (not config.get("actions_shortcut") or not self._provider):
+            native.unregister_extra_shortcut(self._session_hwnd, native.ACTION_HOTKEY)
+            self._shortcut = False
+        elif not self._shortcut and self._session_hwnd and config.get("actions_shortcut") and self._provider:
+            self._shortcut = native.register_extra_shortcut(self._session_hwnd, native.ACTION_HOTKEY)
+        self._render()
+
+    def _hint(self):
+        if not self._provider:
+            return "Type a command. Add a Gemini or Groq key in Voice typing to speak."
+        if not self._session_hwnd:
+            return "Type a command. Windows session notifications are unavailable."
+        provider = _PROVIDERS[self._provider]
+        if self._shortcut:
+            return f"Hold Ctrl+Alt+A to speak · Audio goes to {provider}."
+        if self._config.get("actions_shortcut"):
+            return f"Ctrl+Alt+A unavailable · Speak sends audio to {provider}."
+        return f"Speak sends audio to {provider}."
+
+    def _show(self, *, activate):
+        if self._panel is None:
+            self._panel = ActionPanel(self, self._notch)
+            self._panel.finished.connect(self.reset)
+            self._render()
+        anchor = self._notch.geometry().center() if activate else QCursor.pos()
+        self._panel.show_below(anchor, activate=activate)
+
+    def open(self):
+        self._show(activate=True)
+
+    def _render(self, status="", confirmation=""):
+        if self._panel is None:
+            return
+        panel = self._panel
+        busy = self._phase in {"listening", "live", "batch"}
+        panel.command.setEnabled(not busy)
+        panel.mic.setEnabled(bool(self._provider and self._session_hwnd) and (not busy or self.recording))
+        panel.mic.setText("Stop" if self.recording else "Speak")
+        panel.status.setText(status or self._hint())
+        panel.draft.setVisible(self._pending is not None and self._pending.kind == "note")
+        panel.cancel.setVisible(busy or bool(confirmation))
+        panel.confirm.setVisible(bool(confirmation))
+        panel.confirm.setText(confirmation)
+        panel.adjustSize()
+
+    def handle_shortcut(self, shortcut):
+        if shortcut != native.ACTION_HOTKEY or not self._shortcut:
+            return False
+        if native.hold_shortcut_down(ord("A")):
+            self._show(activate=False)
+            self._start_voice(hold=True)
+        return True
+
+    def toggle_voice(self):
+        if self.recording:
+            self._stop_voice()
+        else:
+            self._start_voice(hold=False)
+
+    def _start_voice(self, *, hold):
+        if self.recording or not self._provider or not self._session_hwnd:
+            return
+        if self._notch.dictation.recording:
+            self._render("Finish voice typing before speaking a command.")
+            return
+        self.reset()
+        try:
+            self._mic = native.Microphone()
+        except OSError:
+            self._render("Microphone unavailable. Check Windows input settings or type a command.")
+            return
+        self._hold = hold
+        self._started = time.monotonic()
+        self._phase = "listening"
+        provider = _PROVIDERS[self._provider]
+        self._render(f"Listening · {provider}\n" + ("Release the shortcut to finish." if hold else "Click Stop to finish."))
+        self._poll.start()
+        if self._provider == "gemini" and self._config.get("streaming", True):
+            turn = self._turn
+            live = self._live = GeminiLiveDictation(self)
+            live.failed.connect(lambda _: self._live_failed(turn, live))
+            live.finalized.connect(lambda text, review: self._live_finished(turn, live, text, review))
+            mode = self._config.get("speech_languages", "auto")
+            languages = SPEECH_LANGUAGES.get(mode, SPEECH_LANGUAGES["auto"])[1] if isinstance(mode, str) else ()
+            live.start(self._keys["gemini"][0], [], language_codes=languages)
+
+    def _sample(self):
+        if not self.recording:
+            return
+        try:
+            self._feed(self._mic.read())
+        except OSError:
+            self.reset()
+            self._render("Microphone disconnected. Try again or type a command.")
+            return
+        if time.monotonic() - self._started >= _RECORD_SECONDS:
+            self.reset()
+            self._render("That command was too long. Try again with one short request.")
+        elif self._hold and not native.hold_shortcut_down(ord("A")):
+            self._stop_voice()
+
+    def _feed(self, pcm):
+        if pcm:
+            self._audio.extend(pcm)
+            if self._live is not None:
+                voiced = any(abs(sample) >= 80 for sample in memoryview(pcm).cast("h")[::4])
+                self._live.feed(pcm, voiced=voiced)
+
+    def _stop_voice(self):
+        mic, self._mic = self._mic, None
+        if mic is None:
+            return
+        self._poll.stop()
+        self._stopped = time.monotonic()
+        try:
+            self._feed(mic.close(keep_audio=True))
+        except OSError:
+            self.reset()
+            self._render("Microphone disconnected. Try again or type a command.")
+            return
+        if len(self._audio) < 3840 or not any(abs(sample) >= 80 for sample in memoryview(self._audio).cast("h")[::4]):
+            self.reset()
+            self._render("No speech detected. Try again or type a command.")
+            return
+        self._render("Getting your command…")
+        if self._live is not None and self._live.ready:
+            self._phase = "live"
+            self._timeout.start(_LIVE_STOP_MS)
+            self._live.finish()
+        else:
+            self._batch()
+
+    def _close_live(self):
+        if self._live is not None:
+            live, self._live = self._live, None
+            live.cancel()
+            live.deleteLater()
+
+    def _live_failed(self, turn, live):
+        if turn != self._turn or live is not self._live:
+            return
+        self._close_live()
+        if self._phase == "live":
+            self._batch()
+
+    def _live_finished(self, turn, live, text, review):
+        if turn != self._turn or live is not self._live or self._phase != "live":
+            return
+        if review or not text or time.monotonic() - self._stopped >= _STOP_MS / 1000:
+            self._batch()
+        else:
+            self.submit(text, spoken=True)
+
+    def _batch(self):
+        self._close_live()
+        remaining = _STOP_MS - int((time.monotonic() - self._stopped) * 1000)
+        self._phase = "batch"
+        if remaining <= 0:
+            self._expired()
+            return
+        self._timeout.start(remaining)
+        turn = self._turn
+        api = self._api = DictationApi(self)
+        api.set_keys({self._provider: self._keys[self._provider]})
+        api.finished.connect(lambda text, problem: self._batch_finished(turn, api, text, problem))
+        audio = native.wav_data(self._audio)
+        self._audio.clear()
+        api.transcribe_action(audio, self._provider, self._stopped)
+
+    def _batch_finished(self, turn, api, text, problem):
+        if turn != self._turn or api is not self._api or self._phase != "batch":
+            return
+        if time.monotonic() - self._stopped >= _STOP_MS / 1000:
+            self._expired()
+        elif text and not problem:
+            self.submit(text, spoken=True)
+        else:
+            self.reset()
+            self._render(f"{problem or 'Speech unavailable'}. Try again or type a command.")
+
+    def _expired(self):
+        if self._phase == "live":
+            self._batch()
+        elif self._phase == "batch":
+            self.reset()
+            self._render("Speech recognition timed out. Try again or type a command.")
+
+    def reset(self):
+        self._turn += 1
+        self._pending = None
+        self._phase = ""
+        self._poll.stop()
+        self._timeout.stop()
+        self._close_live()
+        if self._api is not None:
+            api, self._api = self._api, None
+            api.cancel()
+            api.deleteLater()
+        if self._mic is not None:
+            mic, self._mic = self._mic, None
+            mic.close()
+        self._audio.clear()
+        if self._panel is not None:
+            self._panel.draft.clear()
+            self._panel.command.clear()
+        self._render()
+
+    def submit(self, text, *, spoken=False):
+        if not spoken and self._phase in {"listening", "live", "batch"}:
+            return
+        self.reset()
+        action = parse_action(text, self._notch._active_tab_names)
+        if action is None:
+            self._panel.command.setText(text)
+            self._render("Try “Open Music,” “Pause the timer,” or “Note this, …”")
+            return
+        if action.kind == "show_time":
+            self._render(self._timer_status())
+            return
+        if action.kind == "tab" and not spoken:
+            self._panel.reject()
+            self._open_tab(action.value)
+            return
+        self._pending = action
+        self._confirm_until = time.monotonic() + 15
+        if action.kind == "note":
+            self._panel.draft.setPlainText(action.value)
+            self._render("Edit the draft before saving.", "Save note")
+        elif action.kind == "tab":
+            self._render(f"Open the {action.value} tab?", f"Open {action.value}")
+        else:
+            label = self._timer_action(action.kind)
+            if label:
+                timer = self._notch.pomodoro
+                self._timer_snapshot = (timer.state, timer.is_running)
+                self._render(self._timer_status(), label)
+            else:
+                self._pending = None
+                self._render(self._timer_status())
+
+    def _timer_status(self):
+        timer = self._notch.pomodoro
+        if timer.state == PomoState.STOPPED:
+            return "Focus timer is stopped."
+        minutes, seconds = divmod(timer.remaining_seconds, 60)
+        status = "left in this session" if timer.is_running else "left · Paused"
+        return f"{minutes}:{seconds:02d} {status}"
+
+    def _timer_action(self, kind):
+        timer = self._notch.pomodoro
+        if kind == "pause":
+            return "Pause timer" if timer.is_running else ""
+        if timer.is_running or (kind == "resume" and timer.state == PomoState.STOPPED):
+            return ""
+        return "Start focus session" if timer.state == PomoState.STOPPED else "Resume timer"
+
+    def confirm(self):
+        action = self._pending
+        if action is None:
+            return
+        if action.kind != "note" and time.monotonic() >= self._confirm_until:
+            self.reset()
+            self._render("That confirmation expired. Ask again to continue.")
+            return
+        if action.kind == "note":
+            text = self._panel.draft.toPlainText().strip()
+            if not 0 < len(text) <= MAX_NOTE_LENGTH:
+                self._render("Enter a note of up to 4,000 characters.", "Save note")
+                return
+            self._pending = None
+            note = self._notch._tear_off_sticky_note(text)
+            saved = note.save_note()
+            self.reset()
+            self._render("Note saved." if saved else "Could not save. Your note is still open.")
+        elif action.kind == "tab":
+            self.reset()
+            if action.value in self._notch._active_tab_names:
+                self._panel.reject()
+                self._open_tab(action.value)
+            else:
+                self._render(f"{action.value} is disabled in Settings.")
+        else:
+            self.reset()
+            timer = self._notch.pomodoro
+            if self._timer_snapshot != (timer.state, timer.is_running):
+                self._render("The timer changed. " + self._timer_status())
+                return
+            if action.kind == "pause":
+                timer.pause()
+            elif timer.state == PomoState.STOPPED:
+                timer.start()
+            else:
+                timer.resume()
+            self._render(self._timer_status())
+
+    def close(self):
+        self.reset()
+        if self._panel is not None:
+            self._panel.reject()
+        if self._shortcut:
+            native.unregister_extra_shortcut(self._session_hwnd, native.ACTION_HOTKEY)
+            self._shortcut = False
+        if self._session_hwnd is not None:
+            import win32ts
+            from pywintypes import error
+
+            try:
+                win32ts.WTSUnRegisterSessionNotification(self._session_hwnd)
+            except error:
+                pass
+            self._session_hwnd = None
