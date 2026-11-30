@@ -4,14 +4,15 @@ import time
 from pywintypes import error as win_error
 
 from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QImage, QPainter, QPen, QRegion
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QImage, QPainter, QPen, QPolygon
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QTextEdit, QVBoxLayout, QWidget,
+    QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextEdit, QWidget,
 )
 
 from poppy.core.actions import needs_screen
-from poppy.core.screen_assistant import AssistantRequest, screen_snapshot, send_pointer_action
+from poppy.core.screen_assistant import (
+    AssistantRequest, monitor_bounds, pointer_window, screen_snapshot, send_pointer_action,
+)
 from poppy.ui.components import IconButton
 from poppy.ui.cursor_bubble import CursorBubble
 from poppy.ui.icons import Icons
@@ -19,23 +20,19 @@ from poppy.ui.theme import set_widget_style
 
 
 class ScreenPreview(QWidget):
-    area_selected = Signal(QRect)
     point_selected = Signal()
 
     def __init__(self, parent):
         super().__init__(parent)
         self.image = QImage()
-        self.selecting = False
-        self.origin = self.end = None
         self.box = ()
         self.point = None
         self.setFixedHeight(100)
         self.setAccessibleName("Screen preview. Drag to choose an area, then click to mark a point.")
 
-    def show_image(self, image, *, selecting=False):
+    def show_image(self, image):
         self.image = image
-        self.selecting = selecting
-        self.origin = self.end = self.point = None
+        self.point = None
         self.box = ()
         self.setVisible(not image.isNull())
         self.update()
@@ -57,16 +54,6 @@ class ScreenPreview(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawImage(rect, self.image)
-        if self.selecting:
-            area = (QRect(self.origin, self.end).normalized().intersected(rect)
-                    if self.origin is not None and self.end is not None else QRect())
-            painter.save()
-            painter.setClipRegion(QRegion(rect).subtracted(QRegion(area)))
-            painter.fillRect(rect, QColor(13, 16, 22, 140))
-            painter.restore()
-            if not area.isEmpty():
-                painter.setPen(QPen(QColor("#ffffff"), 2))
-                painter.drawRect(area)
         if self.box:
             top, left, bottom, right = self.box
             painter.setPen(QPen(QColor("#54bbff"), 2))
@@ -84,44 +71,60 @@ class ScreenPreview(QWidget):
     def mousePressEvent(self, event):
         point = event.position().toPoint()
         if event.button() == Qt.MouseButton.LeftButton and not self.image.isNull() and self.image_rect().contains(point):
-            if self.selecting:
-                self.origin = self.end = point
-            else:
-                self.point = self.image_point(point)
-                self.point_selected.emit()
-            self.update()
-
-    def mouseMoveEvent(self, event):
-        if self.origin is not None:
-            self.end = event.position().toPoint()
-            self.update()
-
-    def mouseReleaseEvent(self, event):
-        if self.origin is not None and event.button() == Qt.MouseButton.LeftButton:
-            region = QRect(self.image_point(self.origin), self.image_point(event.position().toPoint())).normalized()
-            self.origin = self.end = None
-            if region.width() >= 10 and region.height() >= 10:
-                self.area_selected.emit(region)
+            self.point = self.image_point(point)
+            self.point_selected.emit()
             self.update()
 
 
 class RegionPicker(QDialog):
-    def __init__(self, parent, screen, image):
+    area_selected = Signal(QRect)
+
+    def __init__(self, parent, screen, *, point=False):
         super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
                          Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowTitle("Select screen area · Esc to cancel")
-        self.setAccessibleName("Drag on screen to select an area. Escape cancels.")
+        self.setAccessibleName("Click a scroll target." if point else "Drag on screen to select an area.")
         self.setCursor(Qt.CursorShape.CrossCursor)
-        preview = ScreenPreview(self)
-        preview.setMaximumHeight(16777215)
-        preview.show_image(image, selecting=True)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(preview)
-        self.area_selected = preview.area_selected
+        self._point = point
+        self._origin = self._end = None
         self.setScreen(screen)
         self.setGeometry(screen.geometry())
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), QColor(15, 22, 25, 24))
+            if self._origin is not None and self._end is not None:
+                painter.setPen(QPen(QColor("#78ffe2"), 2))
+                painter.drawRect(QRect(self._origin, self._end).normalized())
+            painter.setPen(Qt.GlobalColor.white)
+            painter.drawText(self.rect().adjusted(0, 18, 0, 0), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                             "Click where to scroll · Esc cancels" if self._point else
+                             "Drag over an area · Esc cancels")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._origin = self._end = event.position().toPoint()
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._origin is not None:
+            self._end = event.position().toPoint()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self._origin is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+        scale = self.devicePixelRatioF()
+        end = event.position().toPoint()
+        region = QRect(self._origin * scale, end * scale).normalized()
+        self._origin = self._end = None
+        self.update()
+        if self._point:
+            self.area_selected.emit(QRect(end * scale, end * scale))
+        elif region.width() >= 10 and region.height() >= 10:
+            self.area_selected.emit(region)
 
     def contextMenuEvent(self, event):
         self.reject()
@@ -147,6 +150,51 @@ class ScreenMarker(QWidget):
             painter.drawEllipse(self.rect().adjusted(6, 6, -6, -6))
 
 
+class LiveInk(QWidget):
+    """Track one selection gesture while the Actions shortcut is held."""
+
+    def __init__(self, parent, screen, start):
+        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowTransparentForInput |
+                         Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._screen = screen
+        self._points = [start]
+
+    def sample(self, point):
+        if not self._screen.geometry().contains(point):
+            self._points.clear()
+            self.hide()
+        if not self._points or (point - self._points[-1]).manhattanLength() < 8:
+            return
+        self._points.append(point)
+        if len(self._points) > 2:
+            rect = QPolygon(self._points).boundingRect()
+            self.setGeometry(rect.adjusted(-4, -4, 4, 4))
+            self.show()
+            self.update()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor("#78ffe2"), 2))
+            painter.drawPolyline(QPolygon([point - self.pos() for point in self._points]))
+
+    def selection(self):
+        points = self._points
+        if len(points) < 8:
+            return None
+        rect = QPolygon(points).boundingRect()
+        extent = min(rect.width(), rect.height())
+        area = abs(sum(a.x() * b.y() - b.x() * a.y() for a, b in zip(points, points[1:] + points[:1]))) / 2
+        if extent < 40 or (points[0] - points[-1]).manhattanLength() > extent * 0.65 or area < rect.width() * rect.height() / 4:
+            return None
+        relative = rect.translated(-self._screen.geometry().topLeft())
+        scale = self._screen.devicePixelRatio()
+        return self._screen.name(), QRect(relative.topLeft() * scale, relative.bottomRight() * scale)
+
+
 class ScreenAssistant(CursorBubble):
     def __init__(self, parent, open_command=None):
         super().__init__(parent, "Poppy Assistant", 334)
@@ -168,6 +216,7 @@ class ScreenAssistant(CursorBubble):
         self._next = None
         self._region = None
         self._bounds = None
+        self._scroll_point = self._scroll_window = None
 
         layout = self.content
         header = QHBoxLayout()
@@ -182,7 +231,7 @@ class ScreenAssistant(CursorBubble):
         layout.addLayout(header)
 
         self.preview = ScreenPreview(self)
-        self.preview.point_selected.connect(self._refresh)
+        self.preview.point_selected.connect(self._point_changed)
         layout.addWidget(self.preview)
         self.input_row = QWidget()
         input_row = QHBoxLayout()
@@ -216,6 +265,7 @@ class ScreenAssistant(CursorBubble):
 
         footer = QHBoxLayout()
         self.capture = self._button("Look", self.select_screen, footer)
+        self.scroll = self._button("Scroll", self.select_scroll, footer)
         self.clear = self._button("Clear area", self._clear, footer)
         footer.addStretch()
         self.listen = self._button("Read aloud", self._read_aloud, footer)
@@ -244,13 +294,15 @@ class ScreenAssistant(CursorBubble):
 
     def _refresh(self, message=""):
         region_ready = self._region is not None
-        self.pinned = region_ready
+        scroll_ready = self._scroll_point is not None
+        self.pinned = region_ready or scroll_ready
         has_answer = bool(self.answer.toPlainText())
         self.avatar_state("think" if self._busy else "idle")
         self.setFixedWidth(186 if self._busy and self._voice_session and not region_ready else 334)
         self.preview.setVisible(region_ready)
-        self.clear.setVisible(region_ready)
+        self.clear.setVisible(region_ready or scroll_ready)
         self.capture.setVisible(not self._busy)
+        self.scroll.setVisible(not self._busy and not scroll_ready)
         self.clear.setEnabled(not self._busy)
         self.input_row.setVisible(not self._busy and (not self._voice_session or region_ready))
         self.send.setEnabled(not self._busy and (bool(self._key) or not region_ready))
@@ -263,23 +315,39 @@ class ScreenAssistant(CursorBubble):
             doc.setTextWidth(self.width() - 30)
             self.answer.setFixedHeight(min(140, round(doc.size().height()) + 4))
         self.listen.setVisible(has_answer and not self._busy)
-        self.pointer_row.setVisible(region_ready and self._bounds is not None and not self._busy)
+        self.pointer_row.setVisible((region_ready and self._bounds is not None or scroll_ready) and not self._busy)
         self.use_highlight.setVisible(region_ready and bool(self.preview.box))
-        for button in (self.point_live, self.click, self.up, self.down):
+        for button in (self.point_live, self.click):
             button.setVisible(region_ready and self._bounds is not None)
             button.setEnabled(self.preview.point is not None and not self._busy)
+        for button in (self.up, self.down):
+            button.setEnabled((self.preview.point is not None or scroll_ready) and not self._busy)
         self.use_highlight.setEnabled(not self._busy)
         self.status.setText(message or (
             "Send this area to Gemini, or mark a point." if region_ready else
+            "Scroll the marked window." if scroll_ready else
             "Poppy" if self._key else "Add a Gemini key in Voice typing to ask questions."
         ))
         self.fit()
 
     def select_screen(self):
+        self._select("capture")
+
+    def select_scroll(self):
+        self._select("scroll")
+
+    def select_ink(self, display, region):
+        self._reset(keep_question=True)
+        self._display, self._region = display, region
+        self._next = "crop"
+        self.hide()
+        self._pending.start()
+
+    def _select(self, operation):
         self._reset(keep_question=True)
         screen = QGuiApplication.screenAt(QCursor.pos()) or self.parent().screen()
         self._display = screen.name()
-        self._next = "capture"
+        self._next = operation
         self.hide()
         self._pending.start()
 
@@ -288,13 +356,24 @@ class ScreenAssistant(CursorBubble):
         if operation is None:
             return
         try:
-            image, bounds = screen_snapshot(self._display)
             screen = next((screen for screen in QGuiApplication.screens() if screen.name() == self._display), None)
-            if operation == "capture":
-                if screen is not None and not image.isNull():
-                    self._show_picker(screen, image, bounds)
+            if operation in {"capture", "scroll"}:
+                if screen is not None:
+                    self._show_picker(screen, point=operation == "scroll")
+                    return
+            elif operation == "crop":
+                image, self._bounds = screen_snapshot(self._display)
+                if not image.isNull() and image.rect().contains(self._region):
+                    self._show_crop(image)
+                    return
+            elif operation in {"up", "down", "bind_scroll"}:
+                if self._scroll_live(operation):
+                    self._reshow("Scroll the marked window.")
+                    if operation != "bind_scroll":
+                        self.move(self._parked)
                     return
             else:
+                image, bounds = screen_snapshot(self._display)
                 target = self._matched_point(image, bounds)
                 if target is not None:
                     if operation == "point" and screen is not None:
@@ -303,8 +382,8 @@ class ScreenAssistant(CursorBubble):
                     if send_pointer_action(operation, *target):
                         self.reject()
                         return
-            message = ("Could not capture that display." if operation == "capture" else
-                       "The target changed or Windows blocked input. Capture the area again.")
+            message = ("Could not capture that display." if operation in {"capture", "crop"} else
+                       "The target changed or Windows blocked input. Choose it again.")
         except (OSError, win_error):
             message = "Windows could not access that display."
         self._reset(keep_question=True)
@@ -314,23 +393,34 @@ class ScreenAssistant(CursorBubble):
         self._refresh(message)
         self.present(activate=self.editing)
 
-    def _show_picker(self, screen, image, bounds):
-        self._captured_at = time.monotonic()
-        picker = self._picker = RegionPicker(self, screen, image)
-        picker.area_selected.connect(lambda region: self._selected(picker, region, image, bounds))
+    def _show_picker(self, screen, *, point=False):
+        picker = self._picker = RegionPicker(self, screen, point=point)
+        picker.area_selected.connect(lambda region: self._selected(picker, region, point))
         picker.rejected.connect(lambda: self._selection_cancelled(picker))
         picker.show()
         picker.raise_()
         picker.activateWindow()
 
-    def _selected(self, picker, region, image, bounds):
-        if picker is not self._picker or not image.rect().contains(region):
+    def _selected(self, picker, region, point):
+        if picker is not self._picker:
             return
         self._picker = None
         picker.accept()
-        self._region = region
-        self._bounds = bounds
-        self.preview.show_image(image.copy(region))
+        if point:
+            bounds = monitor_bounds(self._display)
+            if bounds is None or not QRect(0, 0, bounds[2] - bounds[0], bounds[3] - bounds[1]).contains(region):
+                self._reshow("Could not locate that scroll target.")
+                return
+            self._scroll_point = bounds[0] + region.x(), bounds[1] + region.y()
+            self._next = "bind_scroll"
+        else:
+            self._region = region
+            self._next = "crop"
+        self._pending.start()
+
+    def _show_crop(self, image):
+        self._captured_at = time.monotonic()
+        self.preview.show_image(image.copy(self._region))
         if self.question.text().strip().casefold().rstrip(".!?") in {"", "look here"}:
             self.question.setText("What’s in this area?")
         self._reshow()
@@ -347,15 +437,35 @@ class ScreenAssistant(CursorBubble):
                 min(self.preview.image.width() - 1, (left + right) * self.preview.image.width() // 2000),
                 min(self.preview.image.height() - 1, (top + bottom) * self.preview.image.height() // 2000))
             self.preview.update()
+            self._point_changed()
             self._refresh("Review the marked spot, then choose one pointer action.")
 
+    def _point_changed(self):
+        self._scroll_point = self._scroll_window = None
+        self._refresh()
+
     def _approve(self, kind):
-        if self._busy or self._region is None or self.preview.point is None or self._bounds is None:
+        selected = self._region is not None and self.preview.point is not None and self._bounds is not None
+        live_scroll = kind in {"up", "down"} and self._scroll_point is not None
+        if self._busy or not (selected or live_scroll):
             return
+        if kind in {"up", "down"} and not live_scroll:
+            self._scroll_point = (self._bounds[0] + self._region.x() + self.preview.point.x(),
+                                  self._bounds[1] + self._region.y() + self.preview.point.y())
         self._stop_speech()
+        self._parked = self.pos()
         self._next = kind
         self.hide()
         self._pending.start()
+
+    def _scroll_live(self, operation):
+        if self._scroll_point is None:
+            return False
+        window = pointer_window(*self._scroll_point)
+        if window is None or (self._scroll_window is not None and self._scroll_window != window):
+            return False
+        self._scroll_window = window
+        return operation == "bind_scroll" or send_pointer_action(operation, *self._scroll_point, window)
 
     def _matched_point(self, image, bounds):
         point = self.preview.point
@@ -382,7 +492,7 @@ class ScreenAssistant(CursorBubble):
 
     def ask(self):
         question = self.question.text().strip()
-        if self._busy or not question or self.preview.selecting:
+        if self._busy or not question or self._picker is not None:
             return
         if self._region is None and self._open_command and self._open_command(question):
             return
@@ -450,11 +560,17 @@ class ScreenAssistant(CursorBubble):
         self._reset(keep_question=True)
         self._refresh()
 
-    def _reset(self, *, keep_question=False):
+    def interrupt_for_voice(self):
+        self._reset(keep_history=True)
+        self.hide()
+
+    def _reset(self, *, keep_question=False, keep_history=False):
         self._pending.stop()
         self._marker_timer.stop()
         self._next = None
         self._request.cancel()
+        if not keep_history:
+            self._request.clear_history()
         self._stop_speech()
         if self._picker is not None:
             picker, self._picker = self._picker, None
@@ -465,6 +581,7 @@ class ScreenAssistant(CursorBubble):
         self._speak_reply = False
         self._busy = False
         self._region = self._bounds = None
+        self._scroll_point = self._scroll_window = None
         self.preview.show_image(QImage())
         self.answer.clear()
         if not keep_question:

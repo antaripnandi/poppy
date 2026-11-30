@@ -24,11 +24,7 @@ _SCHEMA = {
     "required": ["answer", "box"],
     "additionalProperties": False,
 }
-_POINTER_ACTIONS = {
-    "click": ((0x0002, 0), (0x0004, 0)),
-    "up": ((0x0800, 120),),
-    "down": ((0x0800, -120),),
-}
+_SCROLL_DELTA = {"up": 360, "down": -360}
 
 
 def parse_answer(raw):
@@ -47,7 +43,7 @@ def parse_answer(raw):
     return answer.strip(), ()
 
 
-def question_payload(question, image=None):
+def question_payload(question, image=None, history=()):
     parts = [{"text": question}]
     if image is not None and not image.isNull():
         if max(image.width(), image.height()) > 1440:
@@ -60,6 +56,12 @@ def question_payload(question, image=None):
             raise ValueError("Unable to encode the selected area.")
         parts.append({"inlineData": {"mimeType": "image/png",
                                     "data": base64.b64encode(bytes(encoded)).decode("ascii")}})
+    contents = []
+    for prior_question, prior_answer in history:
+        contents.extend((
+            {"role": "user", "parts": [{"text": prior_question}]},
+            {"role": "model", "parts": [{"text": prior_answer}]},
+        ))
     return {
         "systemInstruction": {"parts": [{"text": (
             "You are Poppy, a concise Windows desktop assistant. Reply in the question's language. "
@@ -70,7 +72,7 @@ def question_payload(question, image=None):
             "box is [top, left, bottom, right] normalized from 0 to 1000 relative to the supplied crop. "
             "Use an empty box when there is no image, no relevant control, or uncertainty."
         )}]},
-        "contents": [{"parts": parts}],
+        "contents": [*contents, {"role": "user", "parts": parts}] if contents else [{"parts": parts}],
         "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": _SCHEMA,
                              "maxOutputTokens": 1000, "thinkingConfig": {"thinkingLevel": "MINIMAL"}},
     }
@@ -83,12 +85,16 @@ class AssistantRequest(QObject):
         super().__init__(parent)
         self._network = QNetworkAccessManager(self)
         self._reply = None
+        self._history = []
+        self._text_question = None
         self._deadline = QTimer(self, interval=15000, singleShot=True)
         self._deadline.timeout.connect(self._timeout)
 
     def ask(self, key, question, image):
         self.cancel()
-        body = json.dumps(question_payload(question, image), ensure_ascii=False).encode()
+        self._text_question = question if image is None else None
+        history = self._history if image is None else ()
+        body = json.dumps(question_payload(question, image, history), ensure_ascii=False).encode()
         request = _provider_request("gemini", key, _URL)
         request.setRawHeader(b"Content-Type", b"application/json")
         reply = self._reply = self._network.post(request, body)
@@ -99,9 +105,13 @@ class AssistantRequest(QObject):
 
     def cancel(self):
         self._deadline.stop()
+        self._text_question = None
         reply, self._reply = self._reply, None
         if reply is not None:
             reply.abort()
+
+    def clear_history(self):
+        self._history.clear()
 
     def _timeout(self):
         self.cancel()
@@ -112,6 +122,7 @@ class AssistantRequest(QObject):
         if reply is not self._reply:
             return
         self._reply = None
+        question, self._text_question = self._text_question, None
         self._deadline.stop()
         status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
         if status == 200 and reply.bytesAvailable() <= _RESPONSE_LIMIT:
@@ -119,6 +130,8 @@ class AssistantRequest(QObject):
                 raw = _result("gemini", "answer", json.loads(bytes(reply.readAll())))
                 answer, box = parse_answer(raw)
                 if answer:
+                    if question:
+                        self._history = [*self._history[-2:], (question, answer)]
                     self.finished.emit(answer, box, "")
                     return
             except ValueError:
@@ -150,35 +163,55 @@ def screen_snapshot(name):
     return image, bounds
 
 
-def send_pointer_action(kind, x, y):
+def pointer_window(x, y):
+    """Identify the root window currently under a physical screen point."""
+    import win32gui
+    import win32process
+
+    window = win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), 2)
+    if window:
+        thread, process = win32process.GetWindowThreadProcessId(window)
+        return window, thread, process
+    return None
+
+
+def send_pointer_action(kind, x, y, expected_window=None):
     """Dispatch one approved input sequence at physical desktop coordinates."""
     import win32api
     import win32gui
     import win32process
 
-    if kind not in _POINTER_ACTIONS:
+    if kind != "click" and kind not in _SCROLL_DELTA:
         return False
     target = win32gui.WindowFromPoint((x, y))
     if not target or win32process.GetWindowThreadProcessId(target)[1] == os.getpid():
         return False
     if win32gui.GetClassName(target) == "Edit" and win32gui.GetWindowLong(target, -16) & 0x20:
         return False
-    if kind != "click" and win32gui.GetAncestor(target, 2) != win32gui.GetForegroundWindow():
-        return False
     user = _user32()
     if any(user.GetAsyncKeyState(key) < 0 for key in (0x01, 0x02, 0x04, 0x10, 0x11, 0x12, 0x5b, 0x5c)):
         return False
+    if kind != "click":
+        if not expected_window or pointer_window(x, y) != expected_window:
+            return False
+        if target != win32gui.WindowFromPoint((x, y)) or not all(-32768 <= axis < 32768 for axis in (x, y)):
+            return False
+        # The wheel message targets the selected control, regardless of keyboard focus.
+        delta = (_SCROLL_DELTA[kind] & 0xFFFF) << 16
+        point = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+        result = ct.c_size_t()
+        return bool(user.SendMessageTimeoutW(target, 0x020A, delta, point, 0x23, 150, ct.byref(result)))
     left, top, width, height = (win32api.GetSystemMetrics(code) for code in (76, 77, 78, 79))
     if not (0 <= x - left < width and 0 <= y - top < height):
         return False
     nx = ((2 * (x - left) + 1) * 65536) // (2 * width)
     ny = ((2 * (y - top) + 1) * 65536) // (2 * height)
-    events = (_MouseInput(nx, ny, 0, 0xc001, 0, 0), *(
-        _MouseInput(0, 0, data & 0xffffffff, flags, 0, 0) for flags, data in _POINTER_ACTIONS[kind]))
+    events = (_MouseInput(nx, ny, 0, 0xc001, 0, 0),
+              _MouseInput(0, 0, 0, 0x0002, 0, 0), _MouseInput(0, 0, 0, 0x0004, 0, 0))
     inputs = (_Input * len(events))()
     for index, event in enumerate(events):
         inputs[index].data.mouse = event
     sent = user.SendInput(len(inputs), inputs, ct.sizeof(_Input))
-    if kind == "click" and sent == 2:  # Release a mouse-down if Windows accepted only the first two inputs.
+    if sent == 2:  # Release a mouse-down if Windows accepted only the first two inputs.
         user.SendInput(1, ct.byref(inputs[2]), ct.sizeof(_Input))
     return sent == len(inputs)

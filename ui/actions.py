@@ -4,6 +4,7 @@ import time
 import os
 
 from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextEdit, QWidget,
 )
@@ -17,7 +18,7 @@ from poppy.core.system_features import AppLauncherIndexer
 from poppy.ui.components import IconButton
 from poppy.ui.cursor_bubble import CursorBubble
 from poppy.ui.icons import Icons
-from poppy.ui.screen_assistant import ScreenAssistant
+from poppy.ui.screen_assistant import LiveInk, ScreenAssistant
 
 
 _RECORD_SECONDS = 12
@@ -98,6 +99,7 @@ class ActionController(QObject):
         self._turn = 0
         self._phase = ""
         self._pending = None
+        self._ink = self._ink_region = None
         self._poll = QTimer(self, interval=40)
         self._poll.timeout.connect(self._sample)
         self._timeout = QTimer(self, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
@@ -159,7 +161,7 @@ class ActionController(QObject):
     def open(self):
         self._show(activate=True)
 
-    def open_assistant(self, question="", *, spoken=False, select_screen=False):
+    def open_assistant(self, question="", *, spoken=False, select_screen=False, region=None, scroll=False):
         if self._phase in {"listening", "live", "batch"}:
             return
         if self._panel is not None:
@@ -168,7 +170,11 @@ class ActionController(QObject):
             self._assistant = ScreenAssistant(self._notch, self._open_from_assistant)
         keys = self._keys.get("gemini", [])
         self._assistant.open_for(keys[0] if keys else "", question, spoken=spoken)
-        if select_screen:
+        if region:
+            self._assistant.select_ink(*region)
+        elif scroll:
+            self._assistant.select_scroll()
+        elif select_screen:
             self._assistant.select_screen()
         elif spoken and question:
             self._assistant.ask()
@@ -226,13 +232,20 @@ class ActionController(QObject):
         if self._notch.dictation.recording:
             self._render("Finish voice typing before speaking a command.")
             return
-        self.suspend()
+        self.reset()
+        if self._assistant is not None:
+            self._assistant.interrupt_for_voice()
         try:
             self._mic = native.Microphone()
         except OSError:
             self._render("Microphone unavailable. Check Windows input settings or type a command.")
             return
         self._hold = hold
+        if hold:
+            point = QCursor.pos()
+            screen = QGuiApplication.screenAt(point)
+            if screen is not None:
+                self._ink = LiveInk(self._notch, screen, point)
         self._released_at = None
         self._started = time.monotonic()
         self._phase = "listening"
@@ -264,6 +277,8 @@ class ActionController(QObject):
             self._render("Microphone disconnected. Try again or type a command.")
             return
         now = time.monotonic()
+        if self._ink is not None:
+            self._ink.sample(QCursor.pos())
         if now - self._started >= _RECORD_SECONDS:
             self.reset()
             self._render("That command was too long. Try again with one short request.")
@@ -287,6 +302,7 @@ class ActionController(QObject):
         if mic is None:
             return
         self._poll.stop()
+        self._end_ink(keep=True)
         self._stopped = time.monotonic()
         try:
             self._feed(mic.close(keep_audio=True))
@@ -295,8 +311,12 @@ class ActionController(QObject):
             self._render("Microphone disconnected. Try again or type a command.")
             return
         if len(self._audio) < 3840 or not any(abs(sample) >= 80 for sample in memoryview(self._audio).cast("h")[::4]):
+            region = self._ink_region
             self.reset()
-            self._render("No speech detected. Try again or type a command.")
+            if region:
+                self.open_assistant(region=region)
+            else:
+                self._render("No speech detected. Try again or type a command.")
             return
         self._render("Getting your command…")
         if self._live is not None and self._live.ready:
@@ -367,6 +387,8 @@ class ActionController(QObject):
         self._phase = ""
         self._poll.stop()
         self._timeout.stop()
+        self._end_ink()
+        self._ink_region = None
         self._close_live()
         if self._api is not None:
             api, self._api = self._api, None
@@ -381,10 +403,22 @@ class ActionController(QObject):
             self._panel.command.clear()
         self._render()
 
+    def _end_ink(self, *, keep=False):
+        if self._ink is not None:
+            ink, self._ink = self._ink, None
+            if keep:
+                self._ink_region = ink.selection()
+            ink.hide()
+            ink.deleteLater()
+
     def submit(self, text, *, spoken=False):
         if not spoken and self._phase in {"listening", "live", "batch"}:
             return
+        region = self._ink_region if spoken else None
         self.reset()
+        if region:
+            self.open_assistant(text.strip(), spoken=True, region=region)
+            return
         action = parse_action(text, self._notch._active_tab_names)
         if action is None:
             command = text.strip()
@@ -395,7 +429,10 @@ class ActionController(QObject):
             if phrase.startswith("open "):
                 self._launch_app(phrase[5:].strip())
                 return
-            if phrase.startswith(("click ", "scroll ", "look for ")):
+            if phrase == "scroll" or phrase.startswith("scroll "):
+                self.open_assistant(spoken=spoken, scroll=True)
+                return
+            if phrase.startswith(("click ", "look for ")):
                 self.open_assistant(command, spoken=spoken, select_screen=True)
                 return
             if phrase.startswith("ask "):

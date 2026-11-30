@@ -51,6 +51,7 @@ def preview(monkeypatch):
     assistant.select_screen()
     assistant._after_hide()
     assistant._picker.area_selected.emit(QRect(10, 20, 80, 60))
+    assistant._after_hide()
     yield assistant, frame, clicks
     assistant.reject()
     parent.close()
@@ -85,6 +86,7 @@ def test_changed_pixels_and_cancelled_approvals_never_dispatch(preview):
     assistant.select_screen()
     assistant._after_hide()
     assistant._picker.area_selected.emit(QRect(10, 20, 80, 60))
+    assistant._after_hide()
     assistant.preview.point = QPoint(22, 20)
     assistant._approve("down")
     assistant.reject()  # The assistant is hidden while it waits to verify the target.
@@ -228,6 +230,92 @@ def test_screen_question_waits_for_an_approved_crop(monkeypatch, message, throug
     assert assistant._picker is not None
     assert requests == []
     assistant._picker.area_selected.emit(QRect(10, 20, 80, 60))
+    assistant._after_hide()
     assert requests == []
     assistant.ask()
     assert requests == [("example", message.removeprefix("Ask "), _frame().copy(QRect(10, 20, 80, 60)))]
+
+
+def test_live_scroll_uses_same_window_without_a_screenshot(monkeypatch):
+    parent = QWidget()
+    assistant = screen_assistant.ScreenAssistant(parent)
+    assistant.open_for("")
+    monkeypatch.setattr(screen_assistant, "monitor_bounds", lambda _: (-200, 0, 0, 120))
+    monkeypatch.setattr(screen_assistant, "screen_snapshot", lambda _: pytest.fail("Scroll must not capture"))
+    target = [(12, 5, 9)]
+    monkeypatch.setattr(screen_assistant, "pointer_window", lambda *args: target[0])
+    sent = []
+    monkeypatch.setattr(screen_assistant, "send_pointer_action", lambda *args: sent.append(args) or True)
+
+    assistant.select_scroll()
+    assistant._after_hide()
+    assistant._picker.area_selected.emit(QRect(20, 30, 1, 1))
+    assistant._after_hide()
+    assert sent == []
+    assert assistant.up.isEnabled()
+    for button in (assistant.down, assistant.up):
+        button.click()
+        assistant._after_hide()
+        assert assistant.isVisible()
+    assert sent == [("down", -180, 30, (12, 5, 9)), ("up", -180, 30, (12, 5, 9))]
+    target[0] = (13, 5, 9)
+    assistant.down.click()
+    assistant._after_hide()
+    assert len(sent) == 2
+    assert "target changed" in assistant.status.text()
+
+
+def test_ink_requires_a_closed_area(audit_app):
+    parent = QWidget()
+    screen = audit_app.primaryScreen()
+    start = QPoint(30, 30)
+    ink = screen_assistant.LiveInk(parent, screen, start)
+    for point in [(60, 30), (90, 30), (90, 60), (90, 90), (60, 90), (30, 90), (30, 60)]:
+        ink.sample(QPoint(*point))
+    assert ink.selection() is not None
+    ink.sample(QPoint(100, 160))
+    assert ink.selection() is None
+
+
+def test_capture_waits_for_mouse_release(monkeypatch):
+    parent = QWidget()
+    assistant = screen_assistant.ScreenAssistant(parent)
+    assistant.open_for("")
+    captured = []
+    monkeypatch.setattr(screen_assistant, "screen_snapshot", lambda display: (
+        captured.append(display) or _frame(), (0, 0, 200, 120)))
+    assistant.select_screen()
+    assistant._after_hide()
+    assert captured == []
+    assistant._picker.area_selected.emit(QRect(10, 20, 80, 60))
+    assert captured == []
+    assistant._after_hide()
+    assert len(captured) == 1
+
+
+def test_spoken_question_uses_the_circled_area_without_uploading(monkeypatch, audit_app):
+    from poppy.ui.actions import ActionController
+
+    parent = QWidget()
+    parent._active_tab_names = []
+    controller = ActionController(parent, lambda _: None)
+    controller.configure({})
+    controller._keys = {"gemini": ["example"]}
+    controller._ink_region = audit_app.primaryScreen().name(), QRect(20, 20, 80, 60)
+    monkeypatch.setattr(screen_assistant, "screen_snapshot", lambda _: (_frame(), (0, 0, 200, 120)))
+    monkeypatch.setattr(screen_assistant.AssistantRequest, "ask", lambda *_: pytest.fail("Sending requires approval"))
+    controller.submit("What is this button?", spoken=True)
+    assistant = controller._assistant
+    assistant._after_hide()
+    assert assistant._picker is None
+    assert assistant.preview.image == _frame().copy(QRect(20, 20, 80, 60))
+    assert assistant.question.text() == "What is this button?"
+
+
+def test_follow_up_sends_previous_text_turn_with_roles():
+    payload = question_payload("And Bengali?", history=[("Translate hello to Hindi", "Namaste.")])
+    assert payload["contents"] == [
+        {"role": "user", "parts": [{"text": "Translate hello to Hindi"}]},
+        {"role": "model", "parts": [{"text": "Namaste."}]},
+        {"role": "user", "parts": [{"text": "And Bengali?"}]},
+    ]
