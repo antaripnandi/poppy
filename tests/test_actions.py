@@ -163,3 +163,83 @@ def test_voice_recovery_uses_full_audio_and_discard_rejects_stale_result(command
     controller.confirm()
     controller.confirm()
     assert opened == ["Music"]
+
+
+def test_voice_can_open_dia_from_registered_apps(command_panel, monkeypatch):
+    controller, _, _ = command_panel
+    monkeypatch.setattr(actions.AppLauncherIndexer, "get_installed_apps", lambda: [])
+    monkeypatch.setattr(actions, "shell_app", lambda name: {
+        "name": "Dia", "cmd": "shell:AppsFolder\\Example.Dia!App",
+    } if name == "dia" else None)
+    calls, spoken = [], []
+    monkeypatch.setattr(actions, "launch_app", calls.append)
+    monkeypatch.setattr(controller, "_speak", spoken.append)
+    controller.submit("Open DI.", spoken=True)
+    assert calls == ["shell:AppsFolder\\Example.Dia!App"]
+    assert spoken == ["Opening Dia…"]
+
+
+def test_voice_can_open_an_explicit_website(command_panel, monkeypatch):
+    controller, _, _ = command_panel
+    opened = []
+    monkeypatch.setattr(actions, "launch_app", opened.append)
+    controller.submit("Open example dot com.", spoken=True)
+    assert opened == ["https://example.com"]
+
+
+def test_browser_tabs_are_reported_locally_and_spoken(command_panel, monkeypatch):
+    controller, _, _ = command_panel
+    controller._window_at_open = (12, 345)
+    monkeypatch.setattr(actions, "browser_tabs", lambda target: ["First page", "Second page"])
+    monkeypatch.setattr(actions, "Thread", lambda target, **_: SimpleNamespace(start=target))
+    spoken = []
+    monkeypatch.setattr(controller, "_speak", spoken.append)
+    controller.submit("What tabs am I opening right now?", spoken=True)
+    assert controller._panel.draft.toPlainText() == "First page\nSecond page"
+    assert controller._panel.draft.isReadOnly()
+    assert spoken == ["2 open tabs. First page. Second page"]
+
+
+def test_discord_greeting_prepares_draft_without_sending(command_panel, monkeypatch):
+    controller, _, _ = command_panel
+    copies = []
+    monkeypatch.setattr(native, "copy_text", lambda hwnd, text: copies.append(text) or True)
+    controller.submit("Say hi to Jamie in Discord.", spoken=True)
+    assert controller._panel.draft.toPlainText() == "Hi!"
+    assert "Jamie" in controller._panel.status.text()
+    assert copies == []
+    controller.confirm()
+    assert copies == ["Hi!"]
+
+
+def test_voice_confirmation_survives_starting_next_capture(command_panel, monkeypatch):
+    controller, _, _ = command_panel
+    controller._provider = "groq"
+    controller._session_hwnd = 1
+    monkeypatch.setattr(native, "Microphone", lambda: SimpleNamespace(close=lambda: b""))
+    written = []
+    monkeypatch.setattr(actions, "type_in_field", lambda text, target: written.append((text, target)) or True)
+    target = (10, 11, (8, 7))
+    controller._typing_target = target
+    controller._show_draft("type_text", "Hello", "Confirm typing", "Type")
+    assert written == []
+    controller._start_voice(hold=True)
+    controller.submit("Confirm.", spoken=True)
+    assert written == []
+    controller._finish_typing(controller._turn, "Hello", target)
+    assert written == [("Hello", target)]
+
+
+def test_approved_scheduled_app_runs_without_recording(command_panel, monkeypatch):
+    controller, _, _ = command_panel
+    monkeypatch.setattr(controller, "_find_app", lambda _: {"name": "Dia", "cmd": "Dia"})
+    calls = []
+    monkeypatch.setattr(actions, "launch_app", calls.append)
+    controller.submit("Open Dia in 5 minutes", spoken=True)
+    assert not controller._scheduled_timer.isActive()
+    controller.confirm()
+    assert controller._scheduled_timer.isActive()
+    assert not controller.recording
+    controller._scheduled_timer.stop()
+    controller._run_scheduled_app()
+    assert calls == ["Dia"]

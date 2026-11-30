@@ -218,7 +218,7 @@ def send_pointer_action(kind, x, y, expected_window=None):
     import win32gui
     import win32process
 
-    if kind != "click" and kind not in _SCROLL_DELTA:
+    if kind not in {"click", "move"} and kind not in _SCROLL_DELTA:
         return False
     target = win32gui.WindowFromPoint((x, y))
     if not target or win32process.GetWindowThreadProcessId(target)[1] == os.getpid():
@@ -228,7 +228,7 @@ def send_pointer_action(kind, x, y, expected_window=None):
     user = _user32()
     if any(user.GetAsyncKeyState(key) < 0 for key in (0x01, 0x02, 0x04, 0x10, 0x11, 0x12, 0x5b, 0x5c)):
         return False
-    if kind != "click":
+    if kind in _SCROLL_DELTA:
         if not expected_window or pointer_window(x, y) != expected_window:
             return False
         if target != win32gui.WindowFromPoint((x, y)) or not all(-32768 <= axis < 32768 for axis in (x, y)):
@@ -245,6 +245,8 @@ def send_pointer_action(kind, x, y, expected_window=None):
     ny = ((2 * (y - top) + 1) * 65536) // (2 * height)
     events = (_MouseInput(nx, ny, 0, 0xc001, 0, 0),
               _MouseInput(0, 0, 0, 0x0002, 0, 0), _MouseInput(0, 0, 0, 0x0004, 0, 0))
+    if kind == "move":
+        events = events[:1]
     inputs = (_Input * len(events))()
     for index, event in enumerate(events):
         inputs[index].data.mouse = event

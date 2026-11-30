@@ -276,9 +276,12 @@ class ScreenAssistant(CursorBubble):
         pointer.setContentsMargins(0, 0, 0, 0)
         self.use_highlight = self._button("Mark", self._mark_highlight, pointer)
         self.point_live = self._button("Point", lambda: self._approve("point"), pointer)
+        self.move_live = self._button("Move", lambda: self._approve("move"), pointer)
         self.click = self._button("Click", lambda: self._approve("click"), pointer)
-        self.up = self._button("Scroll ↑", lambda: self._approve("up"), pointer)
-        self.down = self._button("Scroll ↓", lambda: self._approve("down"), pointer)
+        self.up = self._button("↑", lambda: self._approve("up"), pointer)
+        self.up.setAccessibleName("Scroll up")
+        self.down = self._button("↓", lambda: self._approve("down"), pointer)
+        self.down.setAccessibleName("Scroll down")
         layout.addWidget(self.pointer_row)
 
         footer = QHBoxLayout()
@@ -342,7 +345,7 @@ class ScreenAssistant(CursorBubble):
         self.listen.setVisible(has_answer and not self._busy)
         self.pointer_row.setVisible((show_area and self._bounds is not None or scroll_ready) and not self._busy)
         self.use_highlight.setVisible(region_ready and bool(self.preview.box))
-        for button in (self.point_live, self.click):
+        for button in (self.point_live, self.move_live, self.click):
             button.setVisible(region_ready and self._bounds is not None)
             button.setEnabled(self.preview.point is not None and not self._busy)
         for button in (self.up, self.down):
@@ -643,6 +646,20 @@ class ScreenAssistant(CursorBubble):
         self.answer.clear()
         self._reshow("Send the selected area with your question?")
         return True
+
+    def voice_area_action(self, phrase):
+        if self._region is None or self.preview.image.isNull() or self._busy:
+            return False
+        if phrase in {"send area", "share area", "send this area", "share this area"}:
+            self._reshow()
+            self.ask()
+            return True
+        if phrase in {"move there", "move the mouse there", "move my mouse there", "move the pointer there"}:
+            if self.preview.box and self._bounds is not None:
+                self._mark_highlight()
+                self._approve("move")
+                return True
+        return False
 
     def _reset(self, *, keep_question=False, keep_history=False):
         self._pending.stop()
