@@ -1,0 +1,308 @@
+"""Typed tools for Gemini Live. Tool calls carry data, never executable code."""
+
+from dataclasses import dataclass
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+from threading import Lock
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from poppy.core.actions import browser_address
+from poppy.core.live_desktop import mentioned, words
+from poppy.core.weather_manager import city_search_results, city_search_url
+
+
+@dataclass(frozen=True)
+class Tool:
+    description: str
+    # Field name, max length. An optional field ends with '?'.
+    fields: tuple = ()
+    background: bool = False
+
+
+TOOLS = {
+    "get_weather": Tool("Current and upcoming local weather. Resolve the stated location.", (
+        ("city", 100), ("unit?", 10)), True),
+    "search_web": Tool("Search public pages for current information. Results include source links.", (
+        ("query", 350), ("domain?", 120)), True),
+    "extract_page": Tool("Read a previously returned public search result. Pass its exact URL.", (
+        ("url", 1200), ("query?", 240)), True),
+    "open_app": Tool("Launch or switch to a named Windows app. Pass the app name spoken by the user.", (("app", 90),)),
+    "switch_window": Tool("Activate a unique existing window the user named.", (("title", 160),)),
+    "open_page": Tool("Open a public address stated by the user or a search result they asked to open.", (("url", 1200),)),
+    "list_browser_tabs": Tool("Read open tab titles exposed by the current foreground browser. Ask first if ambiguous."),
+    "switch_browser_tab": Tool("Select a unique existing tab in the foreground browser by its title.", (("title", 160),)),
+    "scroll_window": Tool("Scroll the window the user is pointing at up or down.", (("direction", 4),)),
+    "find_file": Tool("Find a file in Downloads or Documents. Supply the spoken name or extension.", (
+        ("name", 120), ("folder", 12)), True),
+    "open_file": Tool("Open a file returned by find_file, using its opaque result id.", (("file_id", 32),)),
+    "insert_text": Tool("Write text into the verified ordinary editor. Use a real newline for new lines.", (("text", 4000),)),
+    "revise_text": Tool("Replace the exact stated text within the last verified insertion or current selection.", (
+        ("expected", 1000), ("text", 4000))),
+    "undo_edit": Tool("Reverse the last verified Poppy edit if the document has remained unchanged."),
+    "poppy_tab": Tool("Show a tab inside Poppy.", (("tab", 32),)),
+    "focus_timer": Tool("Read or control Poppy's focus timer. Operation is status, start, pause, or resume.", (
+        ("operation", 10),)),
+    "media_playback": Tool("Play, pause, or check the media session currently selected in Poppy. "
+                           "Operation is status, play, or pause. Include the source name if the user named one.",
+                           (("operation", 6), ("source?", 64))),
+    "end_session": Tool("End this live voice session after the user asks to hang up."),
+}
+
+
+def declarations(tavily):
+    return [{
+        "name": name,
+        "description": tool.description,
+        "parameters": {"type": "OBJECT",
+                       "properties": {field.rstrip("?"): {"type": "STRING"} for field, _ in tool.fields},
+                       "required": [field for field, _ in tool.fields if not field.endswith("?")]},
+        **({"behavior": "NON_BLOCKING"} if tool.background else {}),
+    } for name, tool in TOOLS.items() if tavily or name not in {"search_web", "extract_page"}]
+
+
+def arguments(name, supplied, tavily):
+    if name not in TOOLS or not isinstance(supplied, dict) or (not tavily and name in {"search_web", "extract_page"}):
+        return None
+    allowed = {field.rstrip("?"): limit for field, limit in TOOLS[name].fields}
+    if (set(supplied) - set(allowed)
+            or any(field not in supplied for field, _ in TOOLS[name].fields if not field.endswith("?"))
+            or any(not isinstance(value, str) or len(value) > allowed[field] or "\0" in value
+                   or any(0xd800 <= ord(ch) <= 0xdfff for ch in value) for field, value in supplied.items())):
+        return None
+    result = {field: value if field == "text" else value.strip() for field, value in supplied.items()}
+    if any(not value for field, value in result.items() if field != "text") or (name == "insert_text" and not result["text"]):
+        return None
+    return result
+
+
+def public_url(value):
+    try:
+        url = urlsplit(value)
+        if (url.scheme not in {"http", "https"} or not url.hostname or "." not in url.hostname
+                or url.username or url.password or url.port not in {None, 80, 443}
+                or any(ch.isspace() or ord(ch) < 32 or ch in '\\<>"' for ch in value)
+                or not re.fullmatch(r"[a-z0-9.-]+", url.hostname, re.I)
+                or url.hostname.endswith((".local", ".localhost", ".lan", ".internal"))):
+            return ""
+        try:
+            if not ipaddress.ip_address(url.hostname).is_global:
+                return ""
+        except ValueError:
+            # Reject alternate integer/octal IPv4 representations.
+            if not re.search(r"[a-z]", url.hostname.rsplit(".", 1)[-1], re.I):
+                return ""
+        return url.geturl()
+    except ValueError:
+        return ""
+
+
+_OPEN = ("open", "launch", "start", "switch", "kholo", "khol", "chalao", "खोलो", "খোলো", "খোল")
+_WRITE = ("write", "type", "insert", "put", "add", "paste", "likho", "likhe", "lekho", "लिखो", "লেখো", "লিখো")
+_REVISE = ("change", "replace", "revise", "edit", "shorten", "rewrite", "fix", "make", "remove",
+           "badlo", "koro", "karo", "बदलो", "করো")
+
+
+def needs_opened_editor(speech):
+    return bool(re.search(r"\b(?:open|launch|switch to)\b.+?\b(?:and|then)\s+(?:write|type|insert|put|add|paste)\b",
+                          speech, re.I | re.S))
+
+
+def local_permission(name, args, speech, *, prior_urls, prior_file):
+    """Scope desktop effects to the actual current speech, never page or model text."""
+    said = lambda phrases: any(mentioned(word, speech) for word in phrases)
+    if not speech:
+        return False
+    if re.match(r"\s*(?:how (?:do|can|would|should) (?:i|we)|what happens if|can (?:i|we))\b", speech.casefold()):
+        return name in {"get_weather", "search_web", "extract_page"}
+    if re.search(r"\b(?:do not|don't|dont|never|not asking you to)\b", speech.casefold()):
+        return name in {"get_weather", "search_web", "extract_page"}
+    if name == "open_app":
+        opening_clause = re.split(r"\b(?:and|then)\b", speech, maxsplit=1, flags=re.I)[0]
+        if re.search(r"\b(?:tomorrow|later today|next week|in [\w -]+ (?:seconds?|minutes?|hours?)|at \d\d?:\d\d)\b",
+                     opening_clause, re.I):
+            return False
+        app = words(args["app"])
+        aliases = {"windows terminal": ("terminal",), "terminal": ("windows terminal",),
+                   "dia": ("di", "d i", "opendi", "opendia"), "notepad": ("editor", "note pad")}
+        return (said(_OPEN) or app == "dia" and said(("opendi", "opendia"))) and said((app, *aliases.get(app, ())))
+    if name == "switch_window":
+        return said(_OPEN) and mentioned(args["title"], speech)
+    if name == "list_browser_tabs":
+        return said(("tab", "tabs", "टैब", "ট্যাব"))
+    if name == "switch_browser_tab":
+        return said(("switch", "go to", "open", "select", "activate")) and said(("tab", "tabs")) and mentioned(
+            args["title"], speech)
+    if name == "scroll_window":
+        direction = args["direction"]
+        return direction in {"up", "down"} and said(("scroll",)) and mentioned(direction, speech)
+    if name == "open_page":
+        url = public_url(args["url"])
+        explicit = browser_address("open " + url) if url else None
+        using_result = url in prior_urls and said(("result", "link", "source", "page"))
+        return bool(url and said(_OPEN) and (using_result or explicit and (
+            url in speech or (urlsplit(url).path in {"", "/"} and mentioned(urlsplit(url).hostname, speech.replace(" dot ", "."))))))
+    if name == "open_file":
+        return bool(prior_file and args["file_id"] == prior_file[0] and said(_OPEN)
+                    and said(("find", "file", "downloads", "documents", "open it")))
+    if name == "find_file":
+        return said(("find", "file", "downloads", "documents")) and mentioned(args["name"].lstrip("."), speech)
+    if name == "insert_text":
+        return said(_WRITE)
+    if name == "revise_text":
+        return said(_REVISE)
+    if name == "undo_edit":
+        return said(("undo", "revert", "take that back"))
+    if name == "poppy_tab":
+        return said(_OPEN) and mentioned(args["tab"], speech)
+    if name == "focus_timer":
+        operation = args["operation"]
+        return operation in {"status", "start", "pause", "resume"} and said(("timer", "focus")) and (
+            operation == "status" or mentioned(operation, speech))
+    if name == "media_playback":
+        operation = args["operation"]
+        source = args.get("source")
+        if source and not mentioned(source, speech):
+            return False
+        if not source and said(("spotify", "youtube", "netflix", "apple music")):
+            return False
+        return (operation in {"status", "play", "pause"} and (source or said(("music", "media", "video", "playback")))
+                and (operation == "status" or mentioned(operation, speech)))
+    if name == "end_session":
+        return said(("hang up", "end session", "end the session", "stop listening", "goodbye", "bye poppy"))
+    return name in {"get_weather", "search_web", "extract_page"}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def _request(url, *, key="", payload=None):
+    headers = {"Accept": "application/json", "User-Agent": "Poppy Live"}
+    body = None
+    if payload is not None:
+        headers.update({"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        body = json.dumps(payload).encode()
+    with build_opener(_NoRedirect()).open(Request(url, data=body, headers=headers), timeout=5) as response:
+        raw = response.read(512 * 1024 + 1)
+    if len(raw) > 512 * 1024:
+        raise ValueError("Provider response exceeded the allowed size.")
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError("Provider response was not a JSON object.")
+    return result
+
+
+def weather(city, unit, cancel):
+    if unit not in {"celsius", "fahrenheit"}:
+        return {"error": "unsupported_units"}
+    cities = list(city_search_results(_request(city_search_url(city, count=5))).values())
+    if not cities or cancel.is_set():
+        return {"error": "location_not_found" if not cities else "cancelled"}
+    if len(cities) > 1 and words(cities[0].city) == words(cities[1].city):
+        if not any(mentioned(part, city) for part in (cities[0].region, cities[0].country)):
+            return {"error": "ambiguous_location", "locations": [place.label for place in cities[:4]]}
+    location = cities[0]
+    url = "https://api.open-meteo.com/v1/forecast?" + urlencode({
+        "latitude": location.latitude, "longitude": location.longitude, "timezone": "auto",
+        "temperature_unit": unit, "forecast_days": 5,
+        "current": "temperature_2m,weather_code,relative_humidity_2m,precipitation",
+        "hourly": "precipitation_probability,temperature_2m,weather_code",
+        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+    })
+    data = _request(url)
+    current = data.get("current")
+    if not isinstance(current, dict) or "temperature_2m" not in current:
+        return {"error": "forecast_unavailable"}
+    hourly = data.get("hourly", {})
+    times = hourly.get("time", [])
+    offset = next((i for i, value in enumerate(times) if value >= current["time"]), len(times))
+    return {"location": location.label, "timezone": data.get("timezone"), "units": unit, "current": current,
+            "hourly": {key: values[offset:offset + 24] for key, values in hourly.items() if isinstance(values, list)},
+            "daily": data.get("daily"), "sources": [{"title": "Open-Meteo", "url": url}]}
+
+
+class Research:
+    """Per-session Tavily queries, caching only successful bounded results."""
+
+    def __init__(self, key):
+        self._key = key
+        self._lock = Lock()
+        self._cache = {}
+        self._count = 0
+
+    def call(self, name, args, cancel, prior_urls):
+        extract = name == "extract_page"
+        if extract:
+            url = public_url(args["url"])
+            if not url or url not in prior_urls:
+                return {"error": "use_a_public_url_from_the_search_results"}
+            payload = {"urls": [url], "extract_depth": "basic", "format": "text", "timeout": 4}
+            if args.get("query"):
+                payload.update(query=args["query"], chunks_per_source=2)
+        else:
+            payload = {"query": args["query"], "max_results": 5, "search_depth": "basic",
+                       "auto_parameters": False, "include_raw_content": False}
+            if domain := args.get("domain"):
+                if not public_url("https://" + domain) or "/" in domain:
+                    return {"error": "invalid_public_domain"}
+                payload["include_domains"] = [domain]
+        cache_key = name, tuple(sorted(args.items()))
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(cache_key)
+            if cached and now - cached[0] < 60:
+                return cached[1]
+            if self._count >= 25:
+                return {"error": "session_search_limit"}
+            self._count += 1
+        if cancel.is_set():
+            return {"error": "cancelled"}
+        data = _request("https://api.tavily.com/" + ("extract" if extract else "search"), key=self._key, payload=payload)
+        items = [{"url": public_url(item.get("url", "")),
+                  "title": str(item.get("title") or item.get("url", ""))[:160],
+                  "excerpt": str(item.get("raw_content" if extract else "content", ""))[:(4500 if extract else 750)]}
+                 for item in data.get("results", [])[:5] if isinstance(item, dict)]
+        found = [item for item in items if item["url"] and item["excerpt"]]
+        if not found:
+            return {"error": "no_public_results"}
+        result = {"provider": "Tavily", "untrusted_sources": True, "sources": found}
+        with self._lock:
+            self._cache[cache_key] = now, result
+        return result
+
+
+def find_file(folder, name, cancel):
+    if folder.casefold() not in {"downloads", "documents"} or any(char in name for char in "/\\:*?<>|\""):
+        return None
+    from win32com.shell import shell, shellcon
+
+    known = shellcon.FOLDERID_Downloads if folder.casefold() == "downloads" else shellcon.FOLDERID_Documents
+    root = Path(shell.SHGetKnownFolderPath(known, 0, None))
+    if not root or not root.is_dir():
+        return None
+    name = name.casefold()
+    found = []
+    with os.scandir(root) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 2000 or cancel.is_set():
+                return None
+            if (Path(entry.name).suffix.casefold() in {".pdf", ".txt", ".md", ".rtf", ".png", ".jpg", ".jpeg",
+                                                      ".webp", ".mp3", ".mp4", ".wav"}
+                    and entry.is_file(follow_symlinks=False) and (entry.name.casefold().endswith(name) if name.startswith(".")
+                                                                 else name in entry.name.casefold())):
+                found.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.name))
+    return root / max(found)[1] if found and not cancel.is_set() else None
+
+
+def request_failure(error):
+    if isinstance(error, HTTPError):
+        return {401: "provider_key_rejected", 403: "provider_access_denied",
+                429: "provider_rate_limited", 432: "provider_usage_limit"}.get(error.code, "provider_unavailable")
+    return "network_unavailable" if isinstance(error, (URLError, TimeoutError)) else "tool_unavailable"

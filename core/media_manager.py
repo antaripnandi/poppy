@@ -433,6 +433,40 @@ class MediaManager(QObject):
     def toggle_play_pause(self):
         self._dispatch_command("toggle")
 
+    def set_playing_checked(self, playing, source, cancel):
+        """Apply a live assistant request to the selected media session only."""
+        with self._lock:
+            if not self._loop or not self._running or not 0 <= self._selected_index < len(self.sessions):
+                return {"error": "no_active_media"}
+            selected = self.sessions[self._selected_index]
+            if source and source.casefold() not in {selected.display_name.casefold(), selected.app_id.casefold()}:
+                return {"error": "requested_media_source_not_selected"}
+            session = selected.session_obj
+            loop = self._loop
+
+        async def change():
+            if cancel.is_set():
+                return {"error": "cancelled"}
+            if playing is not None:
+                requested = await (session.try_play_async() if playing else session.try_pause_async())
+                if not requested:
+                    return {"error": "media_action_declined"}
+            for _ in range(8):
+                if cancel.is_set():
+                    return {"error": "cancelled"}
+                state = session.get_playback_info().playback_status.name
+                if playing is None or state in ({"PLAYING"} if playing else {"PAUSED", "STOPPED"}):
+                    return {"verified": True, "playing": state == "PLAYING"}
+                await asyncio.sleep(0.1)
+            return {"error": "media_action_unverified"}
+
+        future = asyncio.run_coroutine_threadsafe(change(), loop)
+        try:
+            return future.result(2.5)
+        except Exception:
+            future.cancel()
+            return {"error": "media_action_unverified"}
+
     def next_track(self):
         self._dispatch_command("next")
 

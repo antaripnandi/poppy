@@ -22,10 +22,12 @@ from poppy.core.desktop_actions import (
 from poppy.core.dictation_api import DictationApi, SPEECH_LANGUAGES, read_keys
 from poppy.core.dictation_live import GeminiLiveDictation
 from poppy.core.pomodoro import PomoState
+from poppy.core.storage import tavily_key
 from poppy.core.system_features import AppLauncherIndexer
 from poppy.ui.components import IconButton
 from poppy.ui.cursor_bubble import CursorBubble
 from poppy.ui.icons import Icons
+from poppy.ui.live_assistant import LiveAssistant
 from poppy.ui.screen_assistant import LiveInk, ScreenAssistant
 
 
@@ -97,6 +99,7 @@ class ActionController(QObject):
         self._open_tab = open_tab
         self._panel = None
         self._assistant = None
+        self._conversation = LiveAssistant(notch, open_tab)
         self._config = None
         self._keys = {}
         self._provider = ""
@@ -128,7 +131,10 @@ class ActionController(QObject):
 
     @property
     def recording(self):
-        return self._mic is not None
+        return self._mic is not None or self._conversation.active
+
+    def _live_available(self):
+        return bool(self._keys.get("gemini") and self._config.get("live_assistant", True))
 
     def configure(self, config):
         if config == self._config:
@@ -162,6 +168,9 @@ class ActionController(QObject):
             return "Type a command. Add a Gemini or Groq key in Voice typing to speak."
         if not self._session_hwnd:
             return "Type a command. Windows session notifications are unavailable."
+        if self._live_available():
+            return "Press Ctrl+Alt+A once to start or end a live conversation." if self._shortcut else (
+                "Choose Speak to start a live Gemini conversation.")
         provider = _PROVIDERS[self._provider]
         if self._shortcut:
             if self._circle_shortcut:
@@ -212,6 +221,7 @@ class ActionController(QObject):
             self._assistant.ask()
 
     def suspend(self):
+        self._conversation.hang_up()
         self.reset()
         self._scheduled_timer.stop()
         self._scheduled_app = None
@@ -245,10 +255,10 @@ class ActionController(QObject):
         panel = self._panel
         panel.command_row.setVisible(not panel.voice_only)
         busy = self._phase in {"listening", "live", "batch"}
-        panel.avatar_state("listen" if self.recording else "think" if busy else "idle")
+        panel.avatar_state("listen" if self._mic is not None else "think" if busy else "idle")
         panel.command.setEnabled(not busy)
-        panel.mic.setEnabled(bool(self._provider and self._session_hwnd) and (not busy or self.recording))
-        panel.mic.setText("Stop" if self.recording else "Speak")
+        panel.mic.setEnabled(bool(self._provider and self._session_hwnd) and (not busy or self._mic is not None))
+        panel.mic.setText("Stop" if self._mic is not None else "Speak")
         panel.assistant.setEnabled(not busy)
         panel.status.setText(status or self._hint())
         panel.draft.setVisible(self._pending is not None and self._pending.kind in {"note", "discord_draft", "type_text"})
@@ -264,19 +274,37 @@ class ActionController(QObject):
         if circle and self._circle_shortcut:
             down = native.action_circle_down()
         elif shortcut == native.ACTION_HOTKEY and self._shortcut:
+            if self._live_available():
+                self._toggle_conversation()
+                return True
             down = native.hold_shortcut_down(ord("A"))
         else:
             return False
         if down:
+            if self._conversation.active:
+                self._conversation.share_area()
+                return True
             self._show(activate=False)
             self._start_voice(hold=True, circle=circle)
         return True
 
     def toggle_voice(self):
-        if self.recording:
+        if self._mic is not None:
             self._stop_voice()
+        elif self._live_available():
+            self._toggle_conversation()
         else:
             self._start_voice(hold=False)
+
+    def _toggle_conversation(self):
+        if self._conversation.active:
+            self._conversation.hang_up()
+        elif self._mic is None and not self._notch.dictation.recording and self._session_hwnd:
+            if self._panel is not None:
+                self._panel.reject()
+            if self._assistant is not None:
+                self._assistant.reject()
+            self._conversation.start(self._keys["gemini"][0], self._config, tavily_key(self._config))
 
     def _start_voice(self, *, hold, circle=False):
         if self.recording or not self._provider or not self._session_hwnd:
@@ -327,7 +355,7 @@ class ActionController(QObject):
             self._render(("… " if len(words) > 12 else "") + " ".join(words[-12:])[-160:])
 
     def _sample(self):
-        if not self.recording:
+        if self._mic is None:
             return
         try:
             self._feed(self._mic.read())
@@ -825,6 +853,7 @@ class ActionController(QObject):
             self._render(self._timer_status())
 
     def close(self):
+        self._conversation.close()
         self.suspend()
         if self._panel is not None:
             self._panel.reject()

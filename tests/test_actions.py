@@ -126,6 +126,7 @@ def test_voice_recovery_uses_full_audio_and_discard_rejects_stale_result(command
     monkeypatch.setattr(native, "hold_shortcut_down", lambda key: held[0])
     controller._provider = "gemini"
     controller._keys = {"gemini": ["example"], "groq": ["backup"]}
+    controller._config["live_assistant"] = False
     controller._session_hwnd = 1
     controller._shortcut = True
 

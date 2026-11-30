@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QFormLayout, QGridLayout,
 
 from poppy.core.dictation_api import (DictationKeyCheck, PROVIDERS, SPEECH_LANGUAGES, normalize_keys,
                                      protect_keys, read_keys, snippets_from_text)
+from poppy.core.storage import protect_tavily_key, tavily_key
 from poppy.ui.components import SettingRow, ToggleSwitch
 from poppy.ui.theme import set_widget_style
 
@@ -37,7 +38,19 @@ class DictationSettings(QWidget):
         self.voice_editing = ToggleSwitch()
         layout.addWidget(SettingRow("Edit Mode", "Select text and press Ctrl+Alt+Shift+E. Repeat to finish.", self.voice_editing))
         self.actions_shortcut = ToggleSwitch()
-        layout.addWidget(SettingRow("Actions shortcut", "Hold Ctrl+Alt+A to talk or Ctrl+Alt+Shift+A to circle an area.", self.actions_shortcut))
+        layout.addWidget(SettingRow("Actions shortcut", "Ctrl+Alt+A opens Actions. Ctrl+Alt+Shift+A circles an area.",
+                                    self.actions_shortcut))
+        self.live_assistant = ToggleSwitch()
+        layout.addWidget(SettingRow("Live conversation", "Press Ctrl+Alt+A once to start Gemini voice. Press again to hang up.",
+                                    self.live_assistant))
+        self.live_headphones = ToggleSwitch()
+        layout.addWidget(SettingRow("Interrupt with headphones", "Enable when using headphones so Poppy can hear you while speaking.",
+                                    self.live_headphones))
+        self.live_idle = QComboBox()
+        for minutes in (1, 3, 5):
+            self.live_idle.addItem(f"{minutes} min", minutes)
+        layout.addWidget(SettingRow("End idle conversations", "Poppy also ends each live session after 20 minutes.",
+                                    self.live_idle))
         self.shortcut = QLabel()
         self.shortcut.setTextFormat(Qt.TextFormat.PlainText)
         set_widget_style(self.shortcut, "color: #9ca3a5; font-size: 11px;")
@@ -99,6 +112,13 @@ class DictationSettings(QWidget):
         privacy.setWordWrap(True)
         set_widget_style(privacy, "font-size: 11px; color: #a7afaf;")
         layout.addWidget(privacy)
+        self.tavily = QLineEdit()
+        self.tavily.setAccessibleName("Tavily web search API key")
+        self.tavily.setEchoMode(QLineEdit.EchoMode.Password)
+        self.tavily.setMaxLength(256)
+        self.tavily.setPlaceholderText("Optional Tavily key")
+        layout.addWidget(SettingRow("Web research", "Use Tavily search and page extracts. Gemini Search is used without a key.",
+                                    self.tavily))
 
         layout.addSpacing(8)
         heading = QLabel("Text output")
@@ -270,6 +290,11 @@ class DictationSettings(QWidget):
         self.hold_to_talk.setChecked(config.get("hold_to_talk", True))
         self.voice_editing.setChecked(config.get("voice_editing", True))
         self.actions_shortcut.setChecked(config.get("actions_shortcut", False))
+        self.live_assistant.setChecked(config.get("live_assistant", True))
+        self.live_headphones.setChecked(config.get("live_headphones", False))
+        idle = self.live_idle.findData(config.get("live_idle_minutes", 3))
+        self.live_idle.setCurrentIndex(idle if idle >= 0 else 1)
+        self.tavily.setText(tavily_key(config))
         self.continuation_context.setChecked(config.get("continuation_context", False))
         self.cleanup.setChecked(config.get("cleanup", True))
         self.auto_paste.setChecked(config.get("auto_paste", True))
@@ -298,11 +323,20 @@ class DictationSettings(QWidget):
         # Retain the existing encrypted bytes when other settings are saved.
         protected = (previous.get("protected_keys", "") if keys == read_keys(previous)
                      else protect_keys(keys))
+        web_key = self.tavily.text().strip()
+        if web_key and not all(32 < ord(char) < 127 for char in web_key):
+            raise ValueError("Enter a single Tavily API key.")
+        web_key_protected = (previous.get("tavily_key_protected", "") if web_key == tavily_key(previous)
+                             else protect_tavily_key(web_key))
         return {
             "enabled": self.enabled.isChecked(),
             "hold_to_talk": self.hold_to_talk.isChecked(),
             "voice_editing": self.voice_editing.isChecked(),
             "actions_shortcut": self.actions_shortcut.isChecked(),
+            "live_assistant": self.live_assistant.isChecked(),
+            "live_headphones": self.live_headphones.isChecked(),
+            "live_idle_minutes": self.live_idle.currentData(),
+            "tavily_key_protected": web_key_protected,
             "continuation_context": self.continuation_context.isChecked(),
             "cleanup": self.cleanup.isChecked(),
             "auto_paste": self.auto_paste.isChecked(),

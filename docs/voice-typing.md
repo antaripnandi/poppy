@@ -57,3 +57,14 @@ sending a recording or running inference, and shows individual results by key nu
 Keep any populated file private. Poppy encrypts saved keys with Windows. Audio goes to the selected
 transcription provider and cleanup sends the transcript to the chosen editor. Free limits apply to your
 provider account or project. Poppy respects rate-limit cooldowns and uses another configured provider.
+## Live conversation
+
+In **Settings → Voice typing**, add a Gemini key and enable **Live conversation**. Enable **Actions shortcut** to press **Ctrl+Alt+A** once to start and again to hang up. You can also open **Actions** in the drawer and choose **Speak**. While the conversation is active, say “hang up” or use the **Hang up** button. **Mute** closes microphone capture until you turn it back on.
+
+Gemini receives microphone audio and sends back spoken audio throughout the active session. Google documents a free tier for [Gemini 3.8 Live](https://aistudio.google.com/docs/pricing#gemini-3.8-live). Quotas vary by project and free-tier data can be used to improve Google’s services. Poppy ends idle conversations at the configured timeout and caps sessions at 20 minutes. Dictation and Edit Mode have their own shortcuts.
+
+Try “What’s the weather in Siliguri?”, “Open Windows Terminal,” or “Open Notepad and write ‘I’ll send the notes tomorrow.’” Follow up with “Change tomorrow to Friday.” The app checks the document again before revising it. Direct edits require a supported Windows edit control and a verified target. If Windows blocks foreground activation or the editor cannot be verified, Poppy reports the result.
+
+Add a [Tavily key](https://app.tavily.com/) under **Web research** for search and extraction with clickable sources. Windows encrypts the saved key. Without Tavily, Poppy requests Google Search grounding in the live session, subject to your Gemini project’s quota. Weather uses Open-Meteo and leaves the saved dashboard city alone.
+
+Poppy tries Windows echo cancellation on the default audio devices. Enable **Interrupt with headphones** when wearing headphones to use that mode. If Windows echo cancellation is unavailable, Poppy prompts you to wait until it finishes speaking. **Share screen area** sends one crop you choose. Tab listing and activation depend on what the browser exposes to Windows accessibility.

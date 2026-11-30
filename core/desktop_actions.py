@@ -114,7 +114,7 @@ def type_in_field(text, expected=None):
     return count == len(inputs)
 
 
-def browser_tabs(window):
+def browser_tabs(window, *, activate=None, cancelled=None):
     """Read browser chrome only. Use on a worker thread."""
     import win32gui
     import win32process
@@ -131,12 +131,16 @@ def browser_tabs(window):
             _uia_method(client, 63, wintypes.DWORD)(client, 250)
             with _uia_object(client, 6, (wintypes.HWND, hwnd)) as root:
                 with _uia_object(client, 14) as walker:
-                    return _tab_names(walker, root) if root and walker else []
+                    if not root or not walker:
+                        return []
+                    if activate is None:
+                        return _tab_names(walker, root)
+                    return _select_tab(walker, root, window, activate, cancelled)
     except (OSError, psutil.Error, win32gui.error):
         return []
 
 
-def _tab_names(walker, root):
+def _tab_names(walker, root, inspect=None):
     tabs = []
     budget = 350
     deadline = time.monotonic() + 1.0
@@ -160,6 +164,8 @@ def _tab_names(walker, root):
                                 title = ct.wstring_at(name, min(180, _oleaut().SysStringLen(name))).strip()
                                 if title:
                                     tabs.append(title)
+                                    if inspect:
+                                        inspect(title, item)
                         finally:
                             if name:
                                 _oleaut().SysFreeString(name)
@@ -177,3 +183,36 @@ def _tab_names(walker, root):
 
     visit(root, 0)
     return tabs
+
+
+def _select_tab(walker, root, window, title, cancelled):
+    from uuid import UUID
+    from poppy.core.system_controls import GUID
+
+    selection = GUID.from_buffer_copy(UUID("a8efa66a-0fda-421a-9194-38021f3578ea").bytes_le)
+    matches = []
+
+    def collect(label, element):
+        if title.casefold() in label.casefold():
+            with _uia_object(element, 14, (ct.c_int, 10010),
+                             (ct.POINTER(GUID), ct.byref(selection))) as pattern:
+                if pattern:
+                    _uia_method(pattern, 1)(pattern)
+                    matches.append((label, pattern))
+
+    try:
+        _tab_names(walker, root, collect)
+        exact = [match for match in matches if match[0].casefold() == title.casefold()]
+        candidates = exact or matches
+        if len(candidates) != 1 or foreground_window() != window or cancelled.is_set():
+            return []
+        label, pattern = candidates[0]
+        selected = wintypes.BOOL()
+        if (_uia_method(pattern, 3)(pattern) >= 0
+                and _uia_method(pattern, 6, ct.POINTER(wintypes.BOOL))(pattern, ct.byref(selected)) >= 0
+                and selected.value and foreground_window() == window):
+            return [label]
+        return []
+    finally:
+        for _, pattern in matches:
+            _uia_method(pattern, 2)(pattern)

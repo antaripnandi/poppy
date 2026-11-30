@@ -12,6 +12,7 @@ Poppy is a Windows desktop utility that puts a media player, system controls, an
 | **Notes and focus** | Keep a scratchpad or floating notes, run focus sessions, use a countdown or stopwatch, and track screen time by app. Keep Awake can temporarily prevent Windows from sleeping. |
 | **Desktop tools** | Search commands, switch virtual desktops, draw on the screen, or move a tab into a resizable floating window. |
 | **Voice typing** | Dictate into a focused field or copy to the clipboard. Supports hold-to-talk and spoken edits to selected text. Enable it with your own provider key. [Voice typing setup and shortcuts](docs/voice-typing.md) |
+| **Live assistant** | Start one conversation and talk hands-free. Ask for weather, research the web, open apps, and write or revise text in a supported Windows editor. [Live setup and supported actions](docs/voice-typing.md#live-conversation) |
 
 ## Install
 

@@ -1,0 +1,615 @@
+"""Live conversation controls and locally authorized tool dispatch."""
+
+from dataclasses import dataclass
+import logging
+import os
+from threading import Event, Thread
+import time
+from uuid import uuid4
+from pywintypes import error as WindowsError
+
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QPushButton
+
+from poppy.core import dictation_windows as native
+from poppy.core import live_desktop as desktop
+from poppy.core.desktop_actions import active_window_title, browser_tabs, foreground_window
+from poppy.core.live_conversation import LiveConversation
+from poppy.core.live_tools import (
+    TOOLS, Research, arguments, declarations, find_file, local_permission, needs_opened_editor, public_url,
+    request_failure, weather,
+)
+from poppy.core.screen_assistant import pointer_window, screen_snapshot, send_pointer_action
+from poppy.ui.cursor_bubble import CursorBubble
+from poppy.ui.screen_assistant import RegionPicker
+
+
+_LOG = logging.getLogger(__name__)
+
+
+@dataclass
+class Call:
+    id: str
+    name: str
+    args: dict
+    cancelled: Event
+    deadline: float
+
+
+class LiveBubble(CursorBubble):
+    def __init__(self, controller, parent):
+        super().__init__(parent, "Poppy Live", 300)
+        self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
+        head = QHBoxLayout()
+        self.add_avatar(head)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        head.addWidget(self.status, 1)
+        self.content.addLayout(head)
+        self.caption = QLabel()
+        self.caption.setTextFormat(Qt.TextFormat.PlainText)
+        self.caption.setWordWrap(True)
+        self.caption.hide()
+        self.content.addWidget(self.caption)
+        self.mode = QLabel()
+        self.mode.setWordWrap(True)
+        self.content.addWidget(self.mode)
+        row = QHBoxLayout()
+        self.mute = QPushButton("Mute")
+        self.mute.setCheckable(True)
+        self.mute.clicked.connect(controller.toggle_mute)
+        self.captions = QPushButton("Captions")
+        self.captions.setCheckable(True)
+        self.captions.toggled.connect(self._toggle_caption)
+        self.sources = QPushButton("Sources")
+        self.sources.setMenu(QMenu(self.sources))
+        self.sources.hide()
+        stop = QPushButton("Hang up")
+        stop.clicked.connect(controller.hang_up)
+        for button in (self.mute, self.captions, self.sources, stop):
+            button.setAutoDefault(False)
+            row.addWidget(button)
+        self.content.addLayout(row)
+        share = QPushButton("Share screen area")
+        share.setAutoDefault(False)
+        share.clicked.connect(controller.share_area)
+        self.content.addWidget(share)
+        self.pinned = True
+        self.rejected.connect(controller.hang_up)
+
+    def _toggle_caption(self, visible):
+        self.caption.setVisible(visible)
+        self.fit()
+
+
+class LiveAssistant(QObject):
+    stop_worker = Signal()
+    mute_worker = Signal(bool)
+    send_response = Signal(object)
+    send_image = Signal(bytes)
+    worked = Signal(object, object, object)
+
+    def __init__(self, notch, open_tab):
+        super().__init__(notch)
+        self._notch = notch
+        self._open_tab = open_tab
+        self._thread = None
+        self._bubble = None
+        self._picker = None
+        self._active = False
+        self._muted = False
+        self._voice_open = False
+        self._jobs = {}
+        self._waiting = {}
+        self._waiting_timer = QTimer(self, interval=80)
+        self._waiting_timer.timeout.connect(self._advance)
+        self.worked.connect(self._complete)
+
+    @property
+    def active(self):
+        return self._active
+
+    def start(self, key, config, tavily):
+        if self._thread is not None:
+            return
+        self._active = True
+        self._muted = False
+        self._voice_open = False
+        self._action_at = 0.0
+        self._call_count = 0
+        self._capture_focus()
+        self._speech = self._reply = ""
+        self._new_turn = True
+        self._window = self._edit = self._file = None
+        self._named_destination = False
+        self._pending_urls = {}
+        self._seen = set()
+        self._performed = set()
+        self._research = Research(tavily) if tavily else None
+        self._tavily = bool(tavily)
+        self._google_search_limited = False
+        headphones = bool(config.get("live_headphones", False))
+        if self._bubble is None:
+            self._bubble = LiveBubble(self, self._notch)
+        bubble = self._bubble
+        bubble.mute.setChecked(False)
+        bubble.mute.setText("Mute")
+        bubble.caption.clear()
+        bubble.sources.menu().clear()
+        bubble.sources.hide()
+        bubble.mode.setText("Gemini receives audio during this conversation")
+        bubble.mode.setToolTip("")
+        self._status("Connecting")
+        bubble.present()
+
+        self._thread = thread = QThread(self)
+        worker = self._worker = LiveConversation(
+            key, declarations(tavily), headphones=headphones, google_search=not tavily,
+            roman=config.get("output_script") == "roman",
+            idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.start)
+        self.stop_worker.connect(worker.stop)
+        self.mute_worker.connect(worker.mute)
+        self.send_response.connect(worker.respond)
+        self.send_image.connect(worker.share_image)
+        worker.status.connect(self._status)
+        worker.audio_mode.connect(self._audio_mode)
+        worker.search_limited.connect(self._search_limited)
+        worker.caption.connect(self._caption)
+        worker.speech_started.connect(self._speech_started)
+        worker.voice_activity.connect(self._voice_activity)
+        worker.tool_calls.connect(self._calls)
+        worker.tools_cancelled.connect(self._cancel_ids)
+        worker.interrupted.connect(self._interrupted)
+        worker.turn_complete.connect(self._turn_complete)
+        worker.connection_reset.connect(self._reset_connection)
+        worker.sources.connect(self._show_sources)
+        worker.usage.connect(self._audio_usage)
+        worker.finished.connect(self._worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
+        thread.finished.connect(self._thread_finished)
+        thread.start()
+
+    @Slot(str)
+    def _audio_mode(self, mode):
+        if self._active:
+            suffix = "\nGoogle Search quota reached" if self._google_search_limited else ""
+            self._bubble.mode.setText(mode + suffix)
+            self._bubble.fit()
+
+    @Slot()
+    def _search_limited(self):
+        self._google_search_limited = True
+        self._bubble.mode.setToolTip("Add a Tavily key in Voice typing settings to enable web search.")
+
+    @Slot(float, float)
+    def _audio_usage(self, sent, received):
+        _LOG.debug("Live session audio %.1f seconds sent, %.1f seconds received", sent, received)
+        if self._bubble and self._bubble.isVisible():
+            self._bubble.mode.setText(f"Audio streamed · {sent:.0f}s in, {received:.0f}s out")
+
+    @Slot()
+    def share_area(self):
+        if not self._active or self._picker is not None:
+            return
+        screen = QGuiApplication.screenAt(QCursor.pos()) or self._notch.screen()
+        self._bubble.hide()
+        picker = self._picker = RegionPicker(self._notch, screen)
+        picker.setWindowTitle("Share screen area with Gemini")
+        picker.area_selected.connect(lambda area: self._area_chosen(picker, screen.name(), area))
+        picker.rejected.connect(self._area_cancelled)
+        picker.show()
+        picker.activateWindow()
+
+    def _area_chosen(self, picker, display, area):
+        if picker is not self._picker:
+            return
+        self._picker = None
+        picker.accept()
+        session = self._thread
+        QTimer.singleShot(60, self, lambda: self._share_crop(session, display, area))
+
+    def _share_crop(self, session, display, area):
+        if not self._active or self._thread is not session:
+            return
+        try:
+            image, _ = screen_snapshot(display)
+        except (OSError, WindowsError):
+            image = None
+        if image is None or image.isNull() or not image.rect().contains(area):
+            self._status("Couldn’t capture the selected area")
+        else:
+            crop = image.copy(area)
+            if max(crop.width(), crop.height()) > 1024:
+                crop = crop.scaled(1024, 1024, Qt.AspectRatioMode.KeepAspectRatio,
+                                   Qt.TransformationMode.SmoothTransformation)
+            encoded = QByteArray()
+            buffer = QBuffer(encoded)
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+            if crop.save(buffer, "JPEG", 78) and len(encoded) <= 256 * 1024:
+                self.send_image.emit(bytes(encoded))
+                self._status("Area shared · Ask about it")
+            else:
+                self._status("Couldn’t prepare the selected area")
+        self._bubble.present()
+
+    @Slot()
+    def _area_cancelled(self):
+        self._picker = None
+        if self._active:
+            self._bubble.present()
+
+    def _capture_focus(self):
+        self._focus = native._focused_window()
+        self._foreground = foreground_window()
+
+    @Slot(str)
+    def _status(self, text):
+        if self._bubble is None or not self._active:
+            return
+        self._bubble.status.setText(text)
+        self._bubble.avatar_state({"Listening": "listen", "Speaking": "talk", "Connecting": "think",
+                                   "Reconnecting": "think", "Working": "think", "Searching": "think"}.get(text, "idle"))
+        self._bubble.fit()
+
+    @Slot()
+    def _speech_started(self):
+        if self._active and not self._muted:
+            self._capture_focus()
+
+    @Slot(bool)
+    def _voice_activity(self, speaking):
+        if self._active and not self._muted:
+            self._voice_open = speaking
+            if speaking:
+                self._cancel_all(reply=False)
+                self._speech = self._reply = ""
+                self._new_turn = True
+            else:
+                self._advance()
+
+    @Slot(str, str)
+    def _caption(self, speaker, text):
+        if not self._active:
+            return
+        if speaker == "You":
+            if self._muted:
+                return
+            if self._new_turn:
+                self._speech = self._reply = ""
+                self._performed.clear()
+                self._window = None
+                self._named_destination = False
+                self._file = None
+                self._call_count = 0
+                self._new_turn = False
+            self._speech = self._merge_caption(self._speech, text)
+            self._action_at = time.monotonic()
+            phrase = desktop.words(self._speech)
+            if phrase in {"hang up", "stop listening", "end the session", "bye poppy"}:
+                self.hang_up()
+                return
+            if phrase in {"stop", "stop working", "cancel that", "cancel task"}:
+                self._cancel_all(reply=True)
+                self._speech = ""
+                self._status("Task canceled")
+            shown = self._speech
+        else:
+            self._reply = self._merge_caption(self._reply, text)
+            shown = self._reply
+        self._bubble.caption.setText(f"{speaker} · {shown[-360:]}")
+        self._bubble.fit()
+        self._advance()
+
+    @staticmethod
+    def _merge_caption(prior, fragment):
+        fragment = fragment.strip()
+        if not prior or fragment.startswith(prior):
+            return fragment
+        if prior.endswith(fragment):
+            return prior
+        return (prior + " " + fragment)[-2400:]
+
+    @Slot()
+    def _turn_complete(self):
+        self._new_turn = True
+        if self._jobs or self._waiting:
+            self._status("Working")
+
+    @Slot()
+    def _interrupted(self):
+        self._cancel_all(reply=False)
+        if not self._voice_open:
+            self._new_turn = True
+            self._speech = ""
+
+    @Slot()
+    def _reset_connection(self):
+        self._voice_open = False
+        self._interrupted()
+        self._focus = self._foreground = self._window = None
+
+    @Slot(bool)
+    def toggle_mute(self, muted):
+        if self._active:
+            self._muted = muted
+            self._bubble.mute.setChecked(muted)
+            self._bubble.mute.setText("Unmute" if muted else "Mute")
+            if muted:
+                self._cancel_all(reply=True)
+                self._speech = ""
+                self._voice_open = False
+            self.mute_worker.emit(muted)
+
+    @Slot(list)
+    def _calls(self, calls):
+        if not self._active:
+            return
+        for raw in calls[:16]:
+            if not isinstance(raw, dict):
+                continue
+            identifier, name = raw.get("id"), raw.get("name")
+            if (not isinstance(identifier, str) or not 0 < len(identifier) <= 256
+                    or not isinstance(name, str) or identifier in self._seen):
+                continue
+            if len(self._seen) >= 256:
+                self.hang_up()
+                return
+            self._seen.add(identifier)
+            args = arguments(name, raw.get("args", {}), self._tavily)
+            call = Call(identifier, name, args, Event(), time.monotonic() + 1.0)
+            if args is None or len(self._waiting) + len(self._jobs) >= 6:
+                self._result(call, {"error": "invalid_or_excess_tool_call"})
+            else:
+                self._waiting[identifier] = call
+        self._advance()
+
+    def _advance(self):
+        if not self._active:
+            return
+        now = time.monotonic()
+        for job in self._jobs.values():
+            if now >= job.deadline and not job.cancelled.is_set():
+                job.cancelled.set()
+                self._result(job, {"error": "tool_timed_out", "do_not_retry": not TOOLS[job.name].background})
+        foreground_busy = any(not TOOLS[job.name].background for job in self._jobs.values())
+        for identifier, call in list(self._waiting.items()):
+            if len(self._jobs) >= 3 or foreground_busy and not TOOLS[call.name].background:
+                continue
+            allowed = not (self._muted or self._voice_open) and now - self._action_at < 35 and local_permission(
+                call.name, call.args, self._speech, prior_urls=self._pending_urls, prior_file=self._file)
+            if not allowed and now < call.deadline:
+                continue
+            self._waiting.pop(identifier)
+            if not allowed:
+                self._result(call, {"error": "tool_not_authorized_by_current_speech"})
+                continue
+            if self._call_count >= 12:
+                self._result(call, {"error": "turn_tool_limit"})
+                continue
+            self._call_count += 1
+            mutating = call.name in {"insert_text", "revise_text", "undo_edit", "open_app", "open_page",
+                                     "switch_window", "open_file", "poppy_tab", "focus_timer", "switch_browser_tab",
+                                     "scroll_window", "media_playback"}
+            effect = "edit" if call.name in {"insert_text", "revise_text", "undo_edit"} else (
+                call.name, tuple(sorted(call.args.items())))
+            if mutating and effect in self._performed:
+                self._result(call, {"error": "already_attempted_in_this_turn"})
+                continue
+            if mutating:
+                self._performed.add(effect)
+            self._dispatch(call)
+            if not self._active:
+                return
+            foreground_busy |= not TOOLS[call.name].background and identifier in self._jobs
+        if self._waiting or any(not job.cancelled.is_set() for job in self._jobs.values()):
+            if not self._waiting_timer.isActive():
+                self._waiting_timer.start()
+        else:
+            self._waiting_timer.stop()
+
+    def _dispatch(self, call):
+        name, args = call.name, call.args
+        if name == "end_session":
+            self.hang_up()
+            return
+        if name == "poppy_tab":
+            tab = next((tab for tab in self._notch._active_tab_names if tab.casefold() == args["tab"].casefold()), None)
+            if tab:
+                self._open_tab(tab)
+            self._result(call, {"requested_tab": tab} if tab else {"error": "tab_disabled"})
+            return
+        if name == "focus_timer":
+            timer = self._notch.pomodoro
+            operation = args["operation"]
+            if operation != "status":
+                getattr(timer, operation)()
+            self._result(call, {"verified": True, "seconds_left": timer.remaining_seconds,
+                                "running": timer.is_running, "state": timer.state.name})
+            return
+        if name == "scroll_window":
+            import win32api
+
+            x, y = win32api.GetCursorPos()
+            target = pointer_window(x, y)
+            direction = args["direction"]
+            dispatched = bool(target and target[2] != os.getpid() and send_pointer_action(direction, x, y, target))
+            self._result(call, {"scroll_dispatched": dispatched, "verified": False})
+            return
+        self._status("Searching" if name in {"search_web", "extract_page", "get_weather", "find_file"} else "Working")
+        call.deadline = time.monotonic() + (12 if TOOLS[name].background else 6)
+        self._jobs[call.id] = call
+        foreground, focus, window, edit, file = self._foreground, self._focus, self._window, self._edit, self._file
+        if name in {"open_app", "switch_window"}:
+            self._named_destination = True
+        if (name in {"insert_text", "revise_text", "undo_edit"} and window is None
+                and (self._named_destination or needs_opened_editor(self._speech))):
+            self._jobs.pop(call.id)
+            self._result(call, {"error": "requested_destination_not_focused"})
+            return
+        research = self._research
+        urls = set(self._pending_urls)
+        started = time.monotonic()
+
+        def run():
+            import pythoncom
+
+            pythoncom.CoInitialize()
+            try:
+                result, local = self._run_tool(call, foreground, focus, window, edit, file, research, urls)
+            except Exception as error:
+                result, local = {"error": request_failure(error)}, None
+                _LOG.debug("Live tool %s failed (%s)", name, type(error).__name__)
+            finally:
+                pythoncom.CoUninitialize()
+            _LOG.debug("Live tool %s %.0f ms", name, (time.monotonic() - started) * 1000)
+            try:
+                self.worked.emit(call, result, local)
+            except RuntimeError:
+                pass
+
+        Thread(target=run, name=f"Poppy Live {name}", daemon=True).start()
+
+    def _run_tool(self, call, foreground, focus, window, last_edit, file, research, urls):
+        name, args, cancel = call.name, call.args, call.cancelled
+        if cancel.is_set():
+            return {"error": "cancelled"}, None
+        if name in {"search_web", "extract_page"}:
+            return research.call(name, args, cancel, urls), None
+        if name == "get_weather":
+            return weather(args["city"], args.get("unit", "celsius"), cancel), None
+        if name == "media_playback":
+            operation = {"status": None, "play": True, "pause": False}[args["operation"]]
+            return self._notch.media_manager.set_playing_checked(operation, args.get("source"), cancel), None
+        if name == "open_app":
+            return desktop.open_registered_app(args["app"], cancel)
+        if name == "switch_window":
+            return desktop.switch_window(args["title"], cancel)
+        if name == "open_page":
+            url = public_url(args["url"])
+            if not url or cancel.is_set():
+                return {"error": "invalid_page"}, None
+            os.startfile(url)
+            return {"requested_url": url, "verified": False}, None
+        if name in {"list_browser_tabs", "switch_browser_tab"}:
+            target = window or foreground
+            if not target or target != foreground_window():
+                return {"error": "focus_a_browser"}, None
+            if name == "switch_browser_tab":
+                selected = browser_tabs(target, activate=args["title"], cancelled=cancel)
+                return ({"verified": True, "selected_tab": selected[0]} if selected else {
+                    "error": "browser_tab_selection_unavailable"}), None
+            tabs = browser_tabs(target)
+            return ({"verified": True, "tabs": tabs[:30]} if tabs else {
+                "error": "browser_tabs_unavailable", "active_window": active_window_title(target)}), None
+        if name == "find_file":
+            path = find_file(args["folder"], args["name"], cancel)
+            if not path:
+                return {"error": "file_not_found"}, None
+            identifier = uuid4().hex
+            return {"verified": True, "file_id": identifier, "name": path.name}, (identifier, path, path.stat())
+        if name == "open_file":
+            if not file or file[0] != args["file_id"] or not file[1].is_file() or file[1].is_symlink():
+                return {"error": "file_unavailable"}, None
+            if file[1].stat() != file[2] or cancel.is_set():
+                return {"error": "file_changed"}, None
+            os.startfile(file[1])
+            return {"requested_file": file[1].name, "verified": False}, None
+        if name in {"insert_text", "revise_text", "undo_edit"}:
+            return desktop.write_editor(name, args.get("text", ""), args.get("expected"), focus, window, last_edit, cancel)
+        return {"error": "unsupported_tool"}, None
+
+    @Slot(object, object, object)
+    def _complete(self, call, result, local):
+        if self._jobs.pop(call.id, None) is not call or not self._active or call.cancelled.is_set():
+            return
+        if local is not None:
+            if call.name in {"open_app", "switch_window"}:
+                self._window = local
+            elif call.name in {"insert_text", "revise_text", "undo_edit"}:
+                self._edit = local if call.name != "undo_edit" else None
+            elif call.name == "find_file":
+                self._file = local
+        if result.get("sources"):
+            self._show_sources(result["sources"])
+        self._result(call, result)
+        self._advance()
+
+    @Slot(list)
+    def _show_sources(self, sources):
+        if not self._active:
+            return
+        menu = self._bubble.sources.menu()
+        for source in sources:
+            url = public_url(source.get("url") or source.get("uri") or "")
+            if url and url not in self._pending_urls and len(self._pending_urls) < 24:
+                title = str(source.get("title") or url)[:160]
+                self._pending_urls[url] = title
+                menu.addAction(title.replace("&", "&&"), lambda link=url: QDesktopServices.openUrl(QUrl(link)))
+        self._bubble.sources.setVisible(bool(self._pending_urls))
+        self._bubble.fit()
+
+    def _result(self, call, result):
+        if self._active:
+            response = {"id": call.id, "name": call.name, "response": result}
+            self.send_response.emit(response)
+
+    @Slot(list)
+    def _cancel_ids(self, ids):
+        for identifier in ids:
+            call = self._waiting.pop(identifier, None) or self._jobs.get(identifier)
+            if call is not None:
+                call.cancelled.set()
+
+    def _cancel_all(self, *, reply):
+        for call in (*self._waiting.values(), *self._jobs.values()):
+            if not call.cancelled.is_set():
+                call.cancelled.set()
+                if reply:
+                    self._result(call, {"error": "cancelled", "do_not_retry": True})
+        self._waiting.clear()
+        self._waiting_timer.stop()
+
+    @Slot()
+    def hang_up(self):
+        if not self._active:
+            if self._bubble:
+                self._bubble.hide()
+            return
+        self._active = False
+        self._cancel_all(reply=False)
+        if self._picker is not None:
+            self._picker.reject()
+        self._bubble.hide()
+        self._bubble.caption.clear()
+        self.stop_worker.emit()
+
+    @Slot(str)
+    def _worker_finished(self, message):
+        if self._active:
+            self._status(message or "Call ended")
+            self._active = False
+            self._cancel_all(reply=False)
+            if self._picker is not None:
+                self._picker.reject()
+            self._bubble.caption.clear()
+            self._bubble.mute.setEnabled(False)
+        self._speech = self._reply = ""
+        self._edit = self._file = self._window = self._research = None
+
+    @Slot()
+    def _thread_finished(self):
+        thread, self._thread = self._thread, None
+        self._worker = None
+        thread.deleteLater()
+        if self._bubble:
+            self._bubble.mute.setEnabled(True)
+
+    def close(self):
+        self.hang_up()
+        if self._thread is not None:
+            self._thread.wait(3500)
