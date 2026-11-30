@@ -59,7 +59,7 @@ transcription provider and cleanup sends the transcript to the chosen editor. Fr
 provider account or project. Poppy respects rate-limit cooldowns and uses another configured provider.
 ## Live conversation
 
-In **Settings → Voice typing**, add a Gemini key and enable **Live conversation**. Enable **Actions shortcut** to press **Ctrl+Alt+A** once to start and again to hang up. You can also open **Actions** in the drawer and choose **Speak**. While the conversation is active, say “hang up” or use the **Hang up** button. **Mute** closes microphone capture until you turn it back on.
+In **Settings → Voice typing**, add a Gemini key and enable **Live conversation**. Enable **Actions shortcut** to press **Ctrl+Alt+A** once to start and again to hang up. You can also open **Actions** in the drawer and choose **Speak**. Say “hang up” to end the conversation by voice. Right-click the Live pill for mute, captions, sources, and screen sharing. **Mute** closes microphone capture until you turn it back on.
 
 Gemini receives microphone audio and sends back spoken audio throughout the active session. Google documents a free tier for [Gemini 3.8 Live](https://aistudio.google.com/docs/pricing#gemini-3.8-live). Quotas vary by project and free-tier data can be used to improve Google’s services. Poppy ends idle conversations at the configured timeout and caps sessions at 20 minutes. Dictation and Edit Mode have their own shortcuts.
 

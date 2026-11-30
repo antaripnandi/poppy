@@ -10,7 +10,7 @@ from pywintypes import error as WindowsError
 
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QPushButton
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu
 
 from poppy.core import dictation_windows as native
 from poppy.core import live_desktop as desktop
@@ -23,6 +23,7 @@ from poppy.core.live_tools import (
 from poppy.core.screen_assistant import pointer_window, screen_snapshot, send_pointer_action
 from poppy.ui.cursor_bubble import CursorBubble
 from poppy.ui.screen_assistant import RegionPicker
+from poppy.ui.theme import set_widget_style
 
 
 _LOG = logging.getLogger(__name__)
@@ -39,13 +40,18 @@ class Call:
 
 class LiveBubble(CursorBubble):
     def __init__(self, controller, parent):
-        super().__init__(parent, "Poppy Live", 300)
+        super().__init__(parent, "Poppy Live", 128)
+        self._controller = controller
         self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
+        self.content.setContentsMargins(8, 4, 11, 4)
         head = QHBoxLayout()
+        head.setSpacing(5)
         self.add_avatar(head)
+        self._avatar.setFixedSize(24, 24)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
+        set_widget_style(self.status, "color: #edf0f2;")
         head.addWidget(self.status, 1)
         self.content.addLayout(head)
         self.caption = QLabel()
@@ -53,35 +59,39 @@ class LiveBubble(CursorBubble):
         self.caption.setWordWrap(True)
         self.caption.hide()
         self.content.addWidget(self.caption)
-        self.mode = QLabel()
-        self.mode.setWordWrap(True)
-        self.content.addWidget(self.mode)
-        row = QHBoxLayout()
-        self.mute = QPushButton("Mute")
-        self.mute.setCheckable(True)
-        self.mute.clicked.connect(controller.toggle_mute)
-        self.captions = QPushButton("Captions")
-        self.captions.setCheckable(True)
-        self.captions.toggled.connect(self._toggle_caption)
-        self.sources = QPushButton("Sources")
-        self.sources.setMenu(QMenu(self.sources))
-        self.sources.hide()
-        stop = QPushButton("Hang up")
-        stop.clicked.connect(controller.hang_up)
-        for button in (self.mute, self.captions, self.sources, stop):
-            button.setAutoDefault(False)
-            row.addWidget(button)
-        self.content.addLayout(row)
-        share = QPushButton("Share screen area")
-        share.setAutoDefault(False)
-        share.clicked.connect(controller.share_area)
-        self.content.addWidget(share)
         self.pinned = True
         self.rejected.connect(controller.hang_up)
 
+    def show_status(self, text):
+        self.status.setText(text)
+        self.setFixedWidth(max(128, min(252, self.status.fontMetrics().horizontalAdvance(text) + 53))
+                           if self.caption.isHidden() else 252)
+        self.fit()
+
     def _toggle_caption(self, visible):
         self.caption.setVisible(visible)
-        self.fit()
+        self.show_status(self.status.text())
+
+    def contextMenuEvent(self, event):
+        controller = self._controller
+        if not controller.active:
+            return
+        menu = QMenu(self)
+        menu.addAction("Unmute" if controller._muted else "Mute",
+                       lambda: controller.toggle_mute(not controller._muted))
+        captions = menu.addAction("Captions")
+        captions.setCheckable(True)
+        captions.setChecked(not self.caption.isHidden())
+        captions.toggled.connect(self._toggle_caption)
+        menu.addAction("Share screen area", controller.share_area)
+        if controller._pending_urls:
+            sources = menu.addMenu("Sources")
+            for url, title in controller._pending_urls.items():
+                sources.addAction(title.replace("&", "&&"), lambda link=url: QDesktopServices.openUrl(QUrl(link)))
+        menu.addSeparator()
+        menu.addAction("Hang up", controller.hang_up)
+        menu.exec(event.globalPos())
+        menu.deleteLater()
 
 
 class LiveAssistant(QObject):
@@ -89,6 +99,7 @@ class LiveAssistant(QObject):
     mute_worker = Signal(bool)
     send_response = Signal(object)
     send_image = Signal(bytes)
+    send_audio_devices = Signal(bytes, object)
     worked = Signal(object, object, object)
 
     def __init__(self, notch, open_tab):
@@ -103,6 +114,10 @@ class LiveAssistant(QObject):
         self._active = False
         self._muted = False
         self._voice_open = False
+        self._device_refresh = QTimer(self, interval=180, singleShot=True)
+        self._device_refresh.timeout.connect(self._refresh_audio_devices)
+        self._dismiss_status = QTimer(self, interval=6000, singleShot=True)
+        self._dismiss_status.timeout.connect(self._hide_status)
         self._jobs = {}
         self._waiting = {}
         self._waiting_timer = QTimer(self, interval=80)
@@ -138,13 +153,9 @@ class LiveAssistant(QObject):
         if self._bubble is None:
             self._bubble = LiveBubble(self, self._notch)
         bubble = self._bubble
-        bubble.mute.setChecked(False)
-        bubble.mute.setText("Mute")
+        self._dismiss_status.stop()
         bubble.caption.clear()
-        bubble.sources.menu().clear()
-        bubble.sources.hide()
-        bubble.mode.setText("Gemini receives audio during this conversation")
-        bubble.mode.setToolTip("")
+        bubble.setToolTip("Gemini receives audio during this conversation")
         self._status("Connecting")
         bubble.present()
 
@@ -152,15 +163,17 @@ class LiveAssistant(QObject):
 
         if self._devices is None:
             self._devices = QMediaDevices(self)
+            self._devices.audioInputsChanged.connect(self._queue_device_refresh)
+            self._devices.audioOutputsChanged.connect(self._queue_device_refresh)
         self._thread = thread = QThread(self)
         worker = self._worker = LiveConversation(
             key, declarations(tavily), headphones=headphones, google_search=not tavily,
             roman=config.get("output_script") == "roman",
             idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3,
+            input_id=bytes(self._devices.defaultAudioInput().id()),
             output_device=self._devices.defaultAudioOutput())
         worker.moveToThread(thread)
-        self._devices.audioInputsChanged.connect(worker.device_changed)
-        self._devices.audioOutputsChanged.connect(worker.device_changed)
+        self.send_audio_devices.connect(worker.update_audio_devices)
         thread.started.connect(worker.start, Qt.ConnectionType.QueuedConnection)
         self.stop_worker.connect(worker.stop)
         self.mute_worker.connect(worker.mute)
@@ -187,23 +200,35 @@ class LiveAssistant(QObject):
         thread.finished.connect(self._thread_finished)
         thread.start()
 
+    @Slot()
+    def _queue_device_refresh(self):
+        if self._active:
+            self._device_refresh.start()
+
+    @Slot()
+    def _refresh_audio_devices(self):
+        if self._active:
+            self.send_audio_devices.emit(bytes(self._devices.defaultAudioInput().id()), self._devices.defaultAudioOutput())
+
+    @Slot()
+    def _hide_status(self):
+        if not self._active and self._bubble is not None:
+            self._bubble.hide()
+
     @Slot(str)
     def _audio_mode(self, mode):
         if self._active:
             suffix = "\nGoogle Search quota reached" if self._google_search_limited else ""
-            self._bubble.mode.setText(mode + suffix)
-            self._bubble.fit()
+            self._bubble.setToolTip(mode + suffix)
 
     @Slot()
     def _search_limited(self):
         self._google_search_limited = True
-        self._bubble.mode.setToolTip("Add a Tavily key in Voice typing settings to enable web search.")
+        self._bubble.setToolTip("Google Search quota reached. Add a Tavily key in Voice typing settings for web search.")
 
     @Slot(float, float)
     def _audio_usage(self, sent, received):
         _LOG.debug("Live session audio %.1f seconds sent, %.1f seconds received", sent, received)
-        if self._bubble and self._bubble.isVisible():
-            self._bubble.mode.setText(f"Audio streamed · {sent:.0f}s in, {received:.0f}s out")
 
     @Slot()
     def share_area(self):
@@ -264,10 +289,9 @@ class LiveAssistant(QObject):
     def _status(self, text):
         if self._bubble is None or not self._active:
             return
-        self._bubble.status.setText(text)
+        self._bubble.show_status(text)
         self._bubble.avatar_state({"Listening": "listen", "Speaking": "talk", "Connecting": "think",
                                    "Reconnecting": "think", "Working": "think", "Searching": "think"}.get(text, "idle"))
-        self._bubble.fit()
 
     @Slot()
     def _speech_started(self):
@@ -315,7 +339,8 @@ class LiveAssistant(QObject):
             self._reply = self._merge_caption(self._reply, text)
             shown = self._reply
         self._bubble.caption.setText(f"{speaker} · {shown[-360:]}")
-        self._bubble.fit()
+        if not self._bubble.caption.isHidden():
+            self._bubble.fit()
         self._advance()
 
     @staticmethod
@@ -350,8 +375,6 @@ class LiveAssistant(QObject):
     def toggle_mute(self, muted):
         if self._active:
             self._muted = muted
-            self._bubble.mute.setChecked(muted)
-            self._bubble.mute.setText("Unmute" if muted else "Mute")
             if muted:
                 self._cancel_all(reply=True)
                 self._speech = ""
@@ -556,15 +579,10 @@ class LiveAssistant(QObject):
     def _show_sources(self, sources):
         if not self._active:
             return
-        menu = self._bubble.sources.menu()
         for source in sources:
             url = public_url(source.get("url") or source.get("uri") or "")
             if url and url not in self._pending_urls and len(self._pending_urls) < 24:
-                title = str(source.get("title") or url)[:160]
-                self._pending_urls[url] = title
-                menu.addAction(title.replace("&", "&&"), lambda link=url: QDesktopServices.openUrl(QUrl(link)))
-        self._bubble.sources.setVisible(bool(self._pending_urls))
-        self._bubble.fit()
+                self._pending_urls[url] = str(source.get("title") or url)[:160]
 
     def _result(self, call, result):
         if self._active:
@@ -590,6 +608,8 @@ class LiveAssistant(QObject):
     @Slot()
     def hang_up(self):
         self._start_pending = None
+        self._device_refresh.stop()
+        self._dismiss_status.stop()
         if not self._active:
             if self._bubble:
                 self._bubble.hide()
@@ -605,13 +625,16 @@ class LiveAssistant(QObject):
     @Slot(str)
     def _worker_finished(self, message):
         if self._active:
-            self._status(message or "Call ended")
+            self._device_refresh.stop()
             self._active = False
             self._cancel_all(reply=False)
             if self._picker is not None:
                 self._picker.reject()
             self._bubble.caption.clear()
-            self._bubble.mute.setEnabled(False)
+            self._bubble.show_status(message or "Call ended")
+            self._bubble.avatar_state("idle")
+            self._bubble.present()
+            self._dismiss_status.start()
         self._speech = self._reply = ""
         self._edit = self._file = self._window = self._research = None
 
@@ -622,8 +645,6 @@ class LiveAssistant(QObject):
         self._thread = None
         self._worker = None
         thread.deleteLater()
-        if self._bubble:
-            self._bubble.mute.setEnabled(True)
         if self._start_pending is not None:
             args, self._start_pending = self._start_pending, None
             self.start(*args)

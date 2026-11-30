@@ -66,13 +66,14 @@ class LiveConversation(QObject):
     finished = Signal(str)
 
     def __init__(self, key, declarations, *, headphones=False, google_search=False, roman=False, idle_minutes=3,
-                 output_device=None):
+                 input_id=b"", output_device=None):
         super().__init__()
         self._key = key
         self._declarations = declarations
         self._headphones = headphones
         self._google_search = google_search
         self._roman = roman
+        self._input_id = input_id
         self._output_device = output_device
         self._inactivity_limit = 60 * idle_minutes
         self._socket = None
@@ -85,6 +86,7 @@ class LiveConversation(QObject):
         self._playing = self._ready = self._muted = self._closed = False
         self._speech_paused = False
         self._heard_at = self._listen_after = self._last_playback = 0.0
+        self._output_retry_at = 0.0
         self._handle = ""
         self._retries = 0
         self._sent_pcm = self._received_pcm = 0
@@ -149,9 +151,9 @@ class LiveConversation(QObject):
         if "setupComplete" in event:
             self._ready = True
             self._connect_timer.stop()
-            if not self._muted and not self._open_mic():
-                return
-            self.status.emit("Muted" if self._muted else "Listening")
+            if not self._muted:
+                self._open_mic()
+            self.status.emit(self._listen_status())
             _LOG.debug("Live ready %.0f ms", (time.monotonic() - self._started) * 1000)
         if not self._ready:
             return
@@ -228,7 +230,6 @@ class LiveConversation(QObject):
                     self._mic = Microphone()
                     self._echo = False
             except OSError:
-                self._finish("Microphone unavailable. Check Windows sound settings.")
                 return False
             self.audio_mode.emit("Headphones · You can interrupt" if self._headphones else
                                  "Windows echo cancellation" if self._echo else
@@ -240,6 +241,11 @@ class LiveConversation(QObject):
             mic, self._mic = self._mic, None
             mic.close()
 
+    def _listen_status(self):
+        if self._muted:
+            return "Muted"
+        return "Listening" if self._mic is not None else "No microphone"
+
     @Slot(bool)
     def mute(self, muted):
         self._muted = muted
@@ -247,9 +253,9 @@ class LiveConversation(QObject):
             self._close_mic()
             if self._ready:
                 self._send({"realtimeInput": {"audioStreamEnd": True}})
-        elif self._ready and not self._open_mic():
-            return
-        self.status.emit("Muted" if muted else "Speaking" if self._playing else "Listening")
+        elif self._ready:
+            self._open_mic()
+        self.status.emit("Speaking" if self._playing and not muted else self._listen_status())
 
     def _start_speaker(self):
         from PySide6.QtMultimedia import QAudioFormat, QAudioSink
@@ -260,7 +266,6 @@ class LiveConversation(QObject):
         fmt.setChannelCount(1)
         fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
         if device is None or device.isNull() or not device.isFormatSupported(fmt):
-            self._finish("The Windows audio output does not support 24 kHz voice playback.")
             return False
         self._speaker = QAudioSink(device, fmt, self)
         self._speaker.setBufferSize(4800)
@@ -270,12 +275,16 @@ class LiveConversation(QObject):
         if len(self._playback) + len(pcm) > 48000 * 20:
             self._finish("Voice playback fell behind. Start a new conversation.")
             return
-        if self._speaker is None and not self._start_speaker():
-            return
+        if self._speaker is None:
+            if time.monotonic() < self._output_retry_at:
+                return
+            if not self._start_speaker():
+                self._output_unavailable()
+                return
         if not self._playing:
             self._output = self._speaker.start()
             if self._output is None or not self._output.isOpen():
-                self._finish("Couldn’t start Windows audio output.")
+                self._output_unavailable()
                 return
             self._playing = True
             self._speech_paused = False
@@ -292,7 +301,7 @@ class LiveConversation(QObject):
         if size:
             written = self._output.write(bytes(self._playback[:size]))
             if written < 0:
-                self._finish("Windows voice playback stopped.")
+                self._output_unavailable()
             elif written:
                 del self._playback[:written]
 
@@ -305,7 +314,18 @@ class LiveConversation(QObject):
             self._playing = False
             self._listen_after = time.monotonic() + (0 if self._headphones or self._echo else 0.25)
             if self._ready:
-                self.status.emit("Muted" if self._muted else "Listening")
+                self.status.emit(self._listen_status())
+
+    def _reset_speaker(self):
+        self._flush_playback()
+        if self._speaker is not None:
+            self._speaker.deleteLater()
+            self._speaker = None
+
+    def _output_unavailable(self):
+        self._reset_speaker()
+        self._output_retry_at = time.monotonic() + 2
+        self.status.emit("No audio output")
 
     @Slot()
     def _sample(self):
@@ -324,12 +344,12 @@ class LiveConversation(QObject):
         try:
             pcm = self._mic.read()
         except OSError:
-            if self._echo:
-                self._close_mic()
+            use_fallback = self._echo
+            self._close_mic()
+            if use_fallback:
                 self._echo_failed = True
                 self._open_mic()
-                return
-            self._finish("The microphone disconnected.")
+            self.status.emit(self._listen_status())
             return
         if not (self._headphones or self._echo) and (self._playing or now < self._listen_after):
             if not self._speech_paused:
@@ -346,10 +366,29 @@ class LiveConversation(QObject):
                                                   "data": base64.b64encode(pcm).decode("ascii")}}}):
             self._sent_pcm += len(pcm)
 
-    @Slot()
-    def device_changed(self):
-        if self._ready:
-            self._finish("Windows changed the audio device. Start a new conversation.")
+    @Slot(bytes, object)
+    def update_audio_devices(self, input_id, output):
+        previous_output = bytes(self._output_device.id()) if self._output_device is not None else b""
+        output_changed = previous_output != bytes(output.id())
+        input_changed = input_id != self._input_id
+        restart_input = ((input_changed and (self._input_id or self._mic is None))
+                         or (output_changed and not self._headphones and self._mic is not None)
+                         or (input_id and self._mic is None and not self._muted))
+        self._input_id, self._output_device = input_id, output
+        if self._closed or not self._ready or not (input_changed or output_changed or restart_input):
+            return
+        if output_changed:
+            self._reset_speaker()
+            self._output_retry_at = 0.0
+        if restart_input and not self._muted:
+            had_capture = self._mic is not None
+            self._close_mic()
+            self._echo_failed = False
+            if had_capture and not self._send({"realtimeInput": {"audioStreamEnd": True}}):
+                return
+            if self._input_id:
+                self._open_mic()
+        self.status.emit("Speaking" if self._playing else self._listen_status())
 
     def _lost(self):
         if self._closed or self._socket is None:

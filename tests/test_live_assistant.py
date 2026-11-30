@@ -4,7 +4,7 @@ import time
 from types import SimpleNamespace
 
 from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QPushButton, QWidget
 from shiboken6 import isValid
 
 from poppy.core import live_conversation as live
@@ -39,6 +39,49 @@ def test_interruption_discards_queued_and_same_message_audio(audit_app, monkeypa
     assert interrupts == [True]
     assert not worker._playback
     assert audio == []
+
+
+def test_device_refresh_keeps_the_session_and_ignores_unchanged_defaults(audit_app, monkeypatch):
+    def device(identifier):
+        return SimpleNamespace(id=lambda: identifier)
+
+    output = device(b"speaker")
+    worker = live.LiveConversation("example", [], input_id=b"mic", output_device=output)
+    worker._ready = True
+    closed, opened, sent, statuses = [], [], [], []
+    worker._mic = SimpleNamespace(close=lambda: closed.append(True))
+    worker.status.connect(statuses.append)
+    monkeypatch.setattr(worker, "_send", lambda payload: sent.append(payload) or True)
+
+    def open_mic():
+        opened.append(True)
+        worker._mic = SimpleNamespace(close=lambda: closed.append(True))
+        return True
+
+    monkeypatch.setattr(worker, "_open_mic", open_mic)
+    worker.update_audio_devices(b"mic", device(b"speaker"))
+    assert closed == opened == sent == statuses == []
+
+    worker.update_audio_devices(b"usb-mic", output)
+    assert len(closed) == len(opened) == 1
+    assert sent == [{"realtimeInput": {"audioStreamEnd": True}}]
+    assert statuses == ["Listening"] and worker._ready and not worker._closed
+
+    worker.update_audio_devices(b"", output)
+    assert worker._mic is None and statuses[-1] == "No microphone"
+    worker.update_audio_devices(b"usb-mic", device(b"headset"))
+    assert len(opened) == 2 and statuses[-1] == "Listening" and worker._ready
+
+
+def test_live_bubble_shows_compact_status_without_buttons(audit_app):
+    parent = QWidget()
+    controller = LiveAssistant(parent, lambda _: None)
+    bubble = LiveBubble(controller, parent)
+    bubble.show_status("Listening")
+    assert bubble.status.text() == "Listening"
+    assert bubble.width() <= 145 and bubble.height() <= 40
+    assert bubble.caption.isHidden() and not bubble.findChildren(QPushButton)
+    parent.close()
 
 
 def test_rapid_reopen_keeps_workers_alive_until_their_own_thread_deletes_them(audit_app, monkeypatch):
