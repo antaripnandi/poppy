@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from poppy.core import dictation_windows as native
-from poppy.core.actions import Action, MAX_NOTE_LENGTH, parse_action
+from poppy.core.actions import MAX_NOTE_LENGTH, parse_action
 from poppy.core.dictation_api import DictationApi, SPEECH_LANGUAGES, read_keys
 from poppy.core.dictation_live import GeminiLiveDictation
 from poppy.core.pomodoro import PomoState
@@ -202,6 +202,7 @@ class ActionController(QObject):
         panel.cancel.setVisible(not panel.voice_only and (busy or bool(confirmation)))
         panel.confirm.setVisible(bool(confirmation))
         panel.confirm.setText(confirmation)
+        panel.pinned = bool(confirmation)
         panel.setFixedWidth(186 if panel.voice_only and not confirmation and len(panel.status.text()) <= 24 else 320)
         panel.fit()
 
@@ -392,7 +393,7 @@ class ActionController(QObject):
                 self.open_assistant(spoken=spoken, select_screen=phrase != "open assistant")
                 return
             if phrase.startswith("open "):
-                self._offer_app(phrase[5:].strip())
+                self._launch_app(phrase[5:].strip())
                 return
             if phrase.startswith(("click ", "scroll ", "look for ")):
                 self.open_assistant(command, spoken=spoken, select_screen=True)
@@ -430,7 +431,7 @@ class ActionController(QObject):
                 self._pending = None
                 self._render(self._timer_status())
 
-    def _offer_app(self, name):
+    def _launch_app(self, name):
         entry = next((app for app in AppLauncherIndexer.get_installed_apps()
                       if app["name"].casefold() == name and app["cmd"] != "lock"), None)
         if entry is None and name == "spotify":
@@ -438,10 +439,12 @@ class ActionController(QObject):
         if entry is None:
             self._render("No matching app in your Start menu.")
             return
-        self._app_command = entry["cmd"]
-        self._pending = Action("app", entry["name"])
-        self._confirm_until = time.monotonic() + 15
-        self._render(f"Open {entry['name']}?", "Open")
+        try:
+            os.startfile(entry["cmd"])
+        except OSError:
+            self._render(f"Couldn’t open {entry['name']}.")
+        else:
+            self._render(f"Opening {entry['name']}…")
 
     def _timer_status(self):
         timer = self._notch.pomodoro
@@ -477,14 +480,6 @@ class ActionController(QObject):
             saved = note.save_note()
             self.reset()
             self._render("Note saved." if saved else "Could not save. Your note is still open.")
-        elif action.kind == "app":
-            self.reset()
-            try:
-                os.startfile(self._app_command)
-            except OSError:
-                self._render(f"Couldn’t open {action.value}.")
-            else:
-                self._render(f"Opening {action.value}…")
         elif action.kind == "tab":
             self.reset()
             if action.value in self._notch._active_tab_names:

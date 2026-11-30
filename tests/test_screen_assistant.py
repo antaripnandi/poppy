@@ -1,12 +1,14 @@
 import base64
+from types import SimpleNamespace
 
-from PySide6.QtCore import QPoint, QRect, QSize
+from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QImage
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget
 import pytest
 
 from poppy.core.screen_assistant import parse_answer, question_payload
-from poppy.ui import screen_assistant
+from poppy.ui import cursor_bubble, screen_assistant
 from poppy.ui.cursor_bubble import bubble_position
 
 
@@ -151,7 +153,7 @@ def test_cursor_bubble_switches_sides_inside_a_negative_coordinate_monitor():
     assert bounds.contains(QRect(position, size))
 
 
-def test_open_spotify_from_assistant_uses_local_confirmed_route(monkeypatch):
+def test_open_spotify_from_assistant_launches_locally_without_a_prompt(monkeypatch):
     from poppy.ui import actions
 
     parent = QWidget()
@@ -167,7 +169,30 @@ def test_open_spotify_from_assistant_uses_local_confirmed_route(monkeypatch):
     controller.open_assistant()
     controller._assistant.question.setText("Open Spotify.")
     controller._assistant.ask()
-    assert launched == []
-    assert controller._panel.confirm.isVisible()
-    controller.confirm()
     assert launched == ["spotify:"]
+    assert not controller._panel.confirm.isVisible()
+    assert controller._panel.status.text() == "Opening Spotify…"
+
+
+def test_pending_timer_button_stays_put_and_can_be_clicked(monkeypatch):
+    from poppy.core.pomodoro import PomodoroManager
+    from poppy.ui.actions import ActionController
+
+    parent = QWidget()
+    parent._active_tab_names = []
+    parent.pomodoro = PomodoroManager(parent=parent)
+    controller = ActionController(parent, lambda _: None)
+    controller.configure({})
+    cursor = QPoint(170, 130)
+    monkeypatch.setattr(cursor_bubble, "QCursor", SimpleNamespace(pos=lambda: cursor))
+    controller._show(activate=False)
+    controller.submit("Start the timer", spoken=True)
+    panel = controller._panel
+    panel._follow()
+    parked = panel.pos()
+    cursor = panel.confirm.mapToGlobal(panel.confirm.rect().center())
+    panel._follow()
+    assert panel.pos() == parked
+    assert not parent.pomodoro.is_running
+    QTest.mouseClick(panel.confirm, Qt.MouseButton.LeftButton)
+    assert parent.pomodoro.is_running

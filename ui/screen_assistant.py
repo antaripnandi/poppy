@@ -243,6 +243,7 @@ class ScreenAssistant(CursorBubble):
 
     def _refresh(self, message=""):
         region_ready = self._region is not None
+        self.pinned = region_ready
         has_answer = bool(self.answer.toPlainText())
         self.avatar_state("think" if self._busy else "idle")
         self.setFixedWidth(186 if self._busy and self._voice_session and not region_ready else 334)

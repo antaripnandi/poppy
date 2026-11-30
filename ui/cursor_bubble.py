@@ -41,6 +41,7 @@ class CursorBubble(QDialog):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedWidth(width)
         self.editing = False
+        self.pinned = False
         self._cursor_screen = None
         self._side = 1
         self._position = QPointF()
@@ -108,16 +109,25 @@ class CursorBubble(QDialog):
         if hasattr(self, "_avatar"):
             self._draw_avatar()
         cursor = QCursor.pos()
-        display = QGuiApplication.screenAt(cursor) or QGuiApplication.primaryScreen()
+        pinned = self.pinned and self.isVisible()
+        display = self.screen() if pinned else QGuiApplication.screenAt(cursor) or QGuiApplication.primaryScreen()
         if display is None:
+            return
+        bounds = display.availableGeometry().adjusted(8, 8, -8, -8)
+        if pinned:
+            parked = QPoint(max(bounds.left(), min(self.x(), bounds.right() + 1 - self.width())),
+                            max(bounds.top(), min(self.y(), bounds.bottom() + 1 - self.height())))
+            if self.pos() != parked:
+                self.move(parked)
+            self._position = QPointF(parked)
             return
         changed_screen = display != self._cursor_screen
         moving_gently = self._last_cursor is not None and (cursor - self._last_cursor).manhattanLength() <= 8
         self._last_cursor = cursor
         if not changed_screen and self.isVisible():
-            if self.editing or (moving_gently and self.frameGeometry().adjusted(-14, -9, 14, 9).contains(cursor)):
+            frame = self.frameGeometry()
+            if self.editing or frame.contains(cursor) or (moving_gently and frame.adjusted(-14, -9, 14, 9).contains(cursor)):
                 return
-        bounds = display.availableGeometry().adjusted(8, 8, -8, -8)
         target, side = bubble_position(cursor, self.size(), bounds, self._side)
         if changed_screen or side != self._side:
             self._position = QPointF(target)
