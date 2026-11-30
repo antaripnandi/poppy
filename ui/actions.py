@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from poppy.core import dictation_windows as native
-from poppy.core.actions import MAX_NOTE_LENGTH, parse_action
+from poppy.core.actions import MAX_NOTE_LENGTH, needs_screen, parse_action
 from poppy.core.dictation_api import DictationApi, SPEECH_LANGUAGES, read_keys
 from poppy.core.dictation_live import GeminiLiveDictation
 from poppy.core.pomodoro import PomoState
@@ -389,8 +389,8 @@ class ActionController(QObject):
         if action is None:
             command = text.strip()
             phrase = command.casefold().rstrip(".!?")
-            if phrase in {"look here", "look at my screen", "open assistant"}:
-                self.open_assistant(spoken=spoken, select_screen=phrase != "open assistant")
+            if phrase == "open assistant":
+                self.open_assistant(spoken=spoken)
                 return
             if phrase.startswith("open "):
                 self._launch_app(phrase[5:].strip())
@@ -399,7 +399,11 @@ class ActionController(QObject):
                 self.open_assistant(command, spoken=spoken, select_screen=True)
                 return
             if phrase.startswith("ask "):
-                self.open_assistant(command[4:], spoken=spoken)
+                question = command[4:].strip()
+                self.open_assistant(question, spoken=spoken, select_screen=needs_screen(question))
+                return
+            if needs_screen(command):
+                self.open_assistant(command, spoken=spoken, select_screen=True)
                 return
             if spoken and command and self._keys.get("gemini"):
                 self.open_assistant(command, spoken=True)

@@ -196,3 +196,38 @@ def test_pending_timer_button_stays_put_and_can_be_clicked(monkeypatch):
     assert not parent.pomodoro.is_running
     QTest.mouseClick(panel.confirm, Qt.MouseButton.LeftButton)
     assert parent.pomodoro.is_running
+
+
+@pytest.mark.parametrize(("message", "through_voice"), [
+    ("What’s on my screen?", True),
+    ("Can you describe what's on my screen?", True),
+    ("Ask what do you see?", True),
+    ("Look at my screen.", False),
+])
+def test_screen_question_waits_for_an_approved_crop(monkeypatch, message, through_voice):
+    from poppy.ui.actions import ActionController
+
+    parent = QWidget()
+    parent._active_tab_names = []
+    controller = ActionController(parent, lambda _: None)
+    controller.configure({})
+    controller._keys = {"gemini": ["example"]}
+    controller.open()
+    requests = []
+    monkeypatch.setattr(screen_assistant.AssistantRequest, "ask", lambda _, *args: requests.append(args))
+    monkeypatch.setattr(screen_assistant, "screen_snapshot", lambda _: (_frame(), (0, 0, 200, 120)))
+    if through_voice:
+        controller.submit(message, spoken=True)
+    else:
+        controller.open_assistant()
+        controller._assistant.question.setText(message)
+        controller._assistant.ask()
+
+    assistant = controller._assistant
+    assistant._after_hide()
+    assert assistant._picker is not None
+    assert requests == []
+    assistant._picker.area_selected.emit(QRect(10, 20, 80, 60))
+    assert requests == []
+    assistant.ask()
+    assert requests == [("example", message.removeprefix("Ask "), _frame().copy(QRect(10, 20, 80, 60)))]

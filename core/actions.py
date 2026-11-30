@@ -33,6 +33,12 @@ _NOTE = re.compile(
     r"^(?:note this|make a note|note karo|note koro|नोट करो|নোট করো)(?:[,:\s]+)(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
+_SCREEN_QUESTION = re.compile(
+    r"^(?:(?:can|could|would) you )?(?:please )?(?:look (?:at|on)|see|read|describe|explain|check|inspect)"
+    r"\b.*\b(?:my screen|the screen|this screen|my desktop)\b"
+    r"|^(?:what|where|which|who|how)\b.*\b(?:on (?:my|the|this) screen|(?:my|this) screen (?:show|say))"
+    r"|^(?:what (?:can|do) you see|describe what you see|what(?:'s| is) this)$"
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +49,11 @@ class Action:
 
 def _normalize(text):
     return " ".join(unicodedata.normalize("NFC", text).casefold().split()).rstrip(".!?।…")
+
+
+def needs_screen(question):
+    phrase = _normalize(question).replace("’", "'")
+    return phrase == "look here" or bool(_SCREEN_QUESTION.search(phrase))
 
 
 def parse_action(text, enabled_tabs):

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget,
 )
 
+from poppy.core.actions import needs_screen
 from poppy.core.screen_assistant import AssistantRequest, screen_snapshot, send_pointer_action
 from poppy.ui.components import IconButton
 from poppy.ui.cursor_bubble import CursorBubble
@@ -330,6 +331,8 @@ class ScreenAssistant(CursorBubble):
         self._region = region
         self._bounds = bounds
         self.preview.show_image(image.copy(region))
+        if self.question.text().strip().casefold().rstrip(".!?") in {"", "look here"}:
+            self.question.setText("What’s in this area?")
         self._reshow()
 
     def _selection_cancelled(self, picker):
@@ -385,6 +388,9 @@ class ScreenAssistant(CursorBubble):
             return
         if not self._key:
             self._refresh("Add a Gemini key in Voice typing to ask questions.")
+            return
+        if self._region is None and needs_screen(question):
+            self.select_screen()
             return
         self.editing = False
         self._stop_speech()
