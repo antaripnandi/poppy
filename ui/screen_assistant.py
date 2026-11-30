@@ -161,6 +161,7 @@ class LiveInk(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self._screen = screen
         self._points = [start]
+        self._last_move = time.monotonic()
 
     def sample(self, point):
         if not self._screen.geometry().contains(point):
@@ -168,6 +169,13 @@ class LiveInk(QWidget):
             self.hide()
         if not self._points or (point - self._points[-1]).manhattanLength() < 8:
             return
+        now = time.monotonic()
+        if now - self._last_move > 0.4 and self.selection() is None:
+            self._points = [point]
+            self._last_move = now
+            self.hide()
+            return
+        self._last_move = now
         self._points.append(point)
         if len(self._points) > 2:
             rect = QPolygon(self._points).boundingRect()
@@ -183,23 +191,30 @@ class LiveInk(QWidget):
 
     def selection(self):
         points = self._points
-        if len(points) < 8:
-            return None
-        rect = QPolygon(points).boundingRect()
-        extent = min(rect.width(), rect.height())
-        area = abs(sum(a.x() * b.y() - b.x() * a.y() for a, b in zip(points, points[1:] + points[:1]))) / 2
-        if extent < 40 or (points[0] - points[-1]).manhattanLength() > extent * 0.65 or area < rect.width() * rect.height() / 4:
-            return None
-        relative = rect.translated(-self._screen.geometry().topLeft())
-        scale = self._screen.devicePixelRatio()
-        return self._screen.name(), QRect(relative.topLeft() * scale, relative.bottomRight() * scale)
+        for index in range(len(points) - 8, -1, -1):
+            gap = (points[index] - points[-1]).manhattanLength()
+            if gap > 48:
+                continue
+            loop = points[index:]
+            rect = QPolygon(loop).boundingRect()
+            extent = min(rect.width(), rect.height())
+            if extent < 40 or gap > extent * 0.65:
+                continue
+            area = abs(sum(a.x() * b.y() - b.x() * a.y() for a, b in zip(loop, loop[1:] + loop[:1]))) / 2
+            if area >= rect.width() * rect.height() / 4:
+                relative = rect.translated(-self._screen.geometry().topLeft())
+                scale = self._screen.devicePixelRatio()
+                return self._screen.name(), QRect(relative.topLeft() * scale, relative.bottomRight() * scale)
+        return None
 
 
 class ScreenAssistant(CursorBubble):
-    def __init__(self, parent, open_command=None):
+    def __init__(self, parent, open_command=None, propose_action=None):
         super().__init__(parent, "Poppy Assistant", 334)
         self._request = AssistantRequest(self)
         self._request.finished.connect(self._answered)
+        self._request.proposed.connect(self._proposed)
+        self._propose_action = propose_action
         self._pending = QTimer(self, interval=150, singleShot=True,
                                timerType=Qt.TimerType.PreciseTimer)
         self._pending.timeout.connect(self._after_hide)
@@ -215,8 +230,11 @@ class ScreenAssistant(CursorBubble):
         self._busy = False
         self._next = None
         self._region = None
+        self._show_area = False
+        self._waiting_area_question = False
         self._bounds = None
         self._scroll_point = self._scroll_window = None
+        self._scroll_once = False
 
         layout = self.content
         header = QHBoxLayout()
@@ -265,6 +283,8 @@ class ScreenAssistant(CursorBubble):
 
         footer = QHBoxLayout()
         self.capture = self._button("Look", self.select_screen, footer)
+        self.share_area = self._button("Send area", self.ask, footer)
+        self.area_details = self._button("View crop", self._toggle_area_details, footer)
         self.scroll = self._button("Scroll", self.select_scroll, footer)
         self.clear = self._button("Clear area", self._clear, footer)
         footer.addStretch()
@@ -294,17 +314,22 @@ class ScreenAssistant(CursorBubble):
 
     def _refresh(self, message=""):
         region_ready = self._region is not None
+        show_area = region_ready and (self._show_area or not self._voice_session)
         scroll_ready = self._scroll_point is not None
         self.pinned = region_ready or scroll_ready
         has_answer = bool(self.answer.toPlainText())
         self.avatar_state("think" if self._busy else "idle")
         self.setFixedWidth(186 if self._busy and self._voice_session and not region_ready else 334)
-        self.preview.setVisible(region_ready)
-        self.clear.setVisible(region_ready or scroll_ready)
-        self.capture.setVisible(not self._busy)
-        self.scroll.setVisible(not self._busy and not scroll_ready)
+        self.preview.setVisible(show_area)
+        self.share_area.setVisible(region_ready and not show_area and not self._busy and not has_answer)
+        self.share_area.setEnabled(bool(self._key))
+        self.area_details.setVisible(region_ready and self._voice_session and not self._busy)
+        self.area_details.setText("Hide crop" if show_area else "View crop")
+        self.clear.setVisible(show_area or scroll_ready)
+        self.capture.setVisible(not self._busy and not region_ready)
+        self.scroll.setVisible(not self._busy and not scroll_ready and not region_ready)
         self.clear.setEnabled(not self._busy)
-        self.input_row.setVisible(not self._busy and (not self._voice_session or region_ready))
+        self.input_row.setVisible(not self._busy and (not self._voice_session or show_area))
         self.send.setEnabled(not self._busy and (bool(self._key) or not region_ready))
         self.send.setText("Send area" if region_ready else "Ask")
         self.question.setEnabled(not self._busy)
@@ -315,7 +340,7 @@ class ScreenAssistant(CursorBubble):
             doc.setTextWidth(self.width() - 30)
             self.answer.setFixedHeight(min(140, round(doc.size().height()) + 4))
         self.listen.setVisible(has_answer and not self._busy)
-        self.pointer_row.setVisible((region_ready and self._bounds is not None or scroll_ready) and not self._busy)
+        self.pointer_row.setVisible((show_area and self._bounds is not None or scroll_ready) and not self._busy)
         self.use_highlight.setVisible(region_ready and bool(self.preview.box))
         for button in (self.point_live, self.click):
             button.setVisible(region_ready and self._bounds is not None)
@@ -324,17 +349,41 @@ class ScreenAssistant(CursorBubble):
             button.setEnabled((self.preview.point is not None or scroll_ready) and not self._busy)
         self.use_highlight.setEnabled(not self._busy)
         self.status.setText(message or (
+            "What should I look for? Hold Ctrl+Alt+A to ask." if self._waiting_area_question else
             "Send this area to Gemini, or mark a point." if region_ready else
             "Scroll the marked window." if scroll_ready else
             "Poppy" if self._key else "Add a Gemini key in Voice typing to ask questions."
         ))
         self.fit()
 
+    def _toggle_area_details(self):
+        self._show_area = not self._show_area
+        self._refresh()
+
     def select_screen(self):
         self._select("capture")
 
     def select_scroll(self):
         self._select("scroll")
+
+    def scroll_here(self, direction):
+        self._reset()
+        point = QCursor.pos()
+        screen = QGuiApplication.screenAt(point)
+        if screen is None:
+            self._refresh("Move the pointer over the window to scroll.")
+            return
+        bounds = monitor_bounds(screen.name())
+        if bounds is None:
+            self._refresh("Could not locate that scroll target.")
+            return
+        pixel = (point - screen.geometry().topLeft()) * screen.devicePixelRatio()
+        self._scroll_point = bounds[0] + pixel.x(), bounds[1] + pixel.y()
+        self._scroll_once = True
+        self._display = screen.name()
+        self._next = direction
+        self.hide()
+        self._pending.start()
 
     def select_ink(self, display, region):
         self._reset(keep_question=True)
@@ -352,6 +401,7 @@ class ScreenAssistant(CursorBubble):
         self._pending.start()
 
     def _after_hide(self):
+        self._pending.stop()
         operation, self._next = self._next, None
         if operation is None:
             return
@@ -368,6 +418,9 @@ class ScreenAssistant(CursorBubble):
                     return
             elif operation in {"up", "down", "bind_scroll"}:
                 if self._scroll_live(operation):
+                    if self._scroll_once:
+                        self.reject()
+                        return
                     self._reshow("Scroll the marked window.")
                     if operation != "bind_scroll":
                         self.move(self._parked)
@@ -421,6 +474,7 @@ class ScreenAssistant(CursorBubble):
     def _show_crop(self, image):
         self._captured_at = time.monotonic()
         self.preview.show_image(image.copy(self._region))
+        self._waiting_area_question = self._voice_session and not self.question.text().strip()
         if self.question.text().strip().casefold().rstrip(".!?") in {"", "look here"}:
             self.question.setText("What’s in this area?")
         self._reshow()
@@ -442,6 +496,7 @@ class ScreenAssistant(CursorBubble):
 
     def _point_changed(self):
         self._scroll_point = self._scroll_window = None
+        self._scroll_once = False
         self._refresh()
 
     def _approve(self, kind):
@@ -502,6 +557,7 @@ class ScreenAssistant(CursorBubble):
         if self._region is None and needs_screen(question):
             self.select_screen()
             return
+        self._waiting_area_question = False
         self.editing = False
         self._stop_speech()
         self._speak_reply = self._voice_session
@@ -525,6 +581,13 @@ class ScreenAssistant(CursorBubble):
         speak, self._speak_reply = self._speak_reply, False
         if speak and answer:
             self._read_aloud()
+
+    def _proposed(self, proposal):
+        self._busy = False
+        self._speak_reply = False
+        if self._propose_action and self._propose_action(proposal):
+            return
+        self._refresh("That action is unavailable.")
 
     def _read_aloud(self):
         from PySide6.QtTextToSpeech import QTextToSpeech
@@ -560,9 +623,26 @@ class ScreenAssistant(CursorBubble):
         self._reset(keep_question=True)
         self._refresh()
 
-    def interrupt_for_voice(self):
-        self._reset(keep_history=True)
+    def interrupt_for_voice(self, *, keep_area=False):
+        if keep_area and self._region is not None and not self._pending.isActive() and self._marker is None:
+            self._request.cancel()
+            self._stop_speech()
+            self._busy = self._speak_reply = False
+        else:
+            self._reset(keep_history=True)
         self.hide()
+
+    def continue_area(self, question):
+        question = question.strip()
+        if self._region is None or not question:
+            return False
+        if not self._waiting_area_question and not (needs_screen(question) or question.casefold().startswith("what about ")):
+            return False
+        self.question.setText(question)
+        self._waiting_area_question = False
+        self.answer.clear()
+        self._reshow("Send the selected area with your question?")
+        return True
 
     def _reset(self, *, keep_question=False, keep_history=False):
         self._pending.stop()
@@ -571,6 +651,8 @@ class ScreenAssistant(CursorBubble):
         self._request.cancel()
         if not keep_history:
             self._request.clear_history()
+        else:
+            self._request.clear_visual_history()
         self._stop_speech()
         if self._picker is not None:
             picker, self._picker = self._picker, None
@@ -581,6 +663,7 @@ class ScreenAssistant(CursorBubble):
         self._speak_reply = False
         self._busy = False
         self._region = self._bounds = None
+        self._show_area = self._waiting_area_question = False
         self._scroll_point = self._scroll_window = None
         self.preview.show_image(QImage())
         self.answer.clear()

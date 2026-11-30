@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from poppy.core import dictation_windows as native
-from poppy.core.actions import MAX_NOTE_LENGTH, needs_screen, parse_action
+from poppy.core.actions import Action, MAX_NOTE_LENGTH, needs_screen, parse_action
 from poppy.core.dictation_api import DictationApi, SPEECH_LANGUAGES, read_keys
 from poppy.core.dictation_live import GeminiLiveDictation
 from poppy.core.pomodoro import PomoState
@@ -92,6 +92,7 @@ class ActionController(QObject):
         self._provider = ""
         self._session_hwnd = None
         self._shortcut = False
+        self._circle_shortcut = False
         self._mic = None
         self._live = None
         self._api = None
@@ -126,11 +127,14 @@ class ActionController(QObject):
                 self._session_hwnd = hwnd
             except error:
                 pass
-        if self._shortcut and (not config.get("actions_shortcut") or not self._provider):
-            native.unregister_extra_shortcut(self._session_hwnd, native.ACTION_HOTKEY)
-            self._shortcut = False
-        elif not self._shortcut and self._session_hwnd and config.get("actions_shortcut") and self._provider:
-            self._shortcut = native.register_extra_shortcut(self._session_hwnd, native.ACTION_HOTKEY)
+        enabled = bool(self._session_hwnd and config.get("actions_shortcut") and self._provider)
+        for attr, hotkey in (("_shortcut", native.ACTION_HOTKEY), ("_circle_shortcut", native.ACTION_CIRCLE_HOTKEY)):
+            active = getattr(self, attr)
+            if active and not enabled:
+                native.unregister_extra_shortcut(self._session_hwnd, hotkey)
+                setattr(self, attr, False)
+            elif not active and enabled:
+                setattr(self, attr, native.register_extra_shortcut(self._session_hwnd, hotkey))
         self._render()
 
     def _hint(self):
@@ -140,6 +144,8 @@ class ActionController(QObject):
             return "Type a command. Windows session notifications are unavailable."
         provider = _PROVIDERS[self._provider]
         if self._shortcut:
+            if self._circle_shortcut:
+                return "Ctrl+Alt+A to talk · Ctrl+Alt+Shift+A to circle"
             return (f"Hold Ctrl+Alt+A to speak · Audio goes to {provider}."
                     if self._provider != "gemini" else "Hold Ctrl+Alt+A · Voice and questions use Gemini.")
         if self._config.get("actions_shortcut"):
@@ -161,18 +167,22 @@ class ActionController(QObject):
     def open(self):
         self._show(activate=True)
 
-    def open_assistant(self, question="", *, spoken=False, select_screen=False, region=None, scroll=False):
+    def open_assistant(self, question="", *, spoken=False, select_screen=False, region=None, scroll=None):
         if self._phase in {"listening", "live", "batch"}:
             return
         if self._panel is not None:
             self._panel.reject()
         if self._assistant is None:
-            self._assistant = ScreenAssistant(self._notch, self._open_from_assistant)
+            self._assistant = ScreenAssistant(self._notch, self._open_from_assistant, self._propose_action)
+        else:
+            self._assistant.interrupt_for_voice()
         keys = self._keys.get("gemini", [])
         self._assistant.open_for(keys[0] if keys else "", question, spoken=spoken)
         if region:
             self._assistant.select_ink(*region)
-        elif scroll:
+        elif scroll in {"up", "down"}:
+            self._assistant.scroll_here(scroll)
+        elif scroll == "pick":
             self._assistant.select_scroll()
         elif select_screen:
             self._assistant.select_screen()
@@ -190,6 +200,19 @@ class ActionController(QObject):
         self._assistant.reject()
         self._show(activate=False)
         self.submit(text, spoken=True)
+        return True
+
+    def _propose_action(self, action):
+        if action.kind == "tab":
+            tab = next((name for name in self._notch._active_tab_names
+                        if name.casefold() == action.value.casefold()), None)
+            if tab is None:
+                return False
+            action = Action("tab", tab)
+        self._assistant.reject()
+        self._show(activate=False)
+        self.reset()
+        self._present_action(action, spoken=True)
         return True
 
     def _render(self, status="", confirmation=""):
@@ -213,11 +236,16 @@ class ActionController(QObject):
         panel.fit()
 
     def handle_shortcut(self, shortcut):
-        if shortcut != native.ACTION_HOTKEY or not self._shortcut:
+        circle = shortcut == native.ACTION_CIRCLE_HOTKEY
+        if circle and self._circle_shortcut:
+            down = native.action_circle_down()
+        elif shortcut == native.ACTION_HOTKEY and self._shortcut:
+            down = native.hold_shortcut_down(ord("A"))
+        else:
             return False
-        if native.hold_shortcut_down(ord("A")):
+        if down:
             self._show(activate=False)
-            self._start_voice(hold=True)
+            self._start_voice(hold=True, circle=circle)
         return True
 
     def toggle_voice(self):
@@ -226,7 +254,7 @@ class ActionController(QObject):
         else:
             self._start_voice(hold=False)
 
-    def _start_voice(self, *, hold):
+    def _start_voice(self, *, hold, circle=False):
         if self.recording or not self._provider or not self._session_hwnd:
             return
         if self._notch.dictation.recording:
@@ -234,14 +262,15 @@ class ActionController(QObject):
             return
         self.reset()
         if self._assistant is not None:
-            self._assistant.interrupt_for_voice()
+            self._assistant.interrupt_for_voice(keep_area=not circle)
         try:
             self._mic = native.Microphone()
         except OSError:
             self._render("Microphone unavailable. Check Windows input settings or type a command.")
             return
         self._hold = hold
-        if hold:
+        self._circling = circle
+        if circle:
             point = QCursor.pos()
             screen = QGuiApplication.screenAt(point)
             if screen is not None:
@@ -250,7 +279,7 @@ class ActionController(QObject):
         self._started = time.monotonic()
         self._phase = "listening"
         provider = _PROVIDERS[self._provider]
-        self._render("Listening…" if hold else f"Listening · {provider}")
+        self._render("Circle an area…" if circle else "Listening…" if hold else f"Listening · {provider}")
         self._poll.start()
         if self._provider == "gemini" and self._config.get("streaming", True):
             turn = self._turn
@@ -283,7 +312,8 @@ class ActionController(QObject):
             self.reset()
             self._render("That command was too long. Try again with one short request.")
         elif self._hold:
-            if native.hold_shortcut_down(ord("A")):
+            down = native.action_circle_down() if self._circling else native.hold_shortcut_down(ord("A"))
+            if down:
                 self._released_at = None
             elif self._released_at is None:
                 self._released_at = now
@@ -314,7 +344,7 @@ class ActionController(QObject):
             region = self._ink_region
             self.reset()
             if region:
-                self.open_assistant(region=region)
+                self.open_assistant(region=region, spoken=True)
             else:
                 self._render("No speech detected. Try again or type a command.")
             return
@@ -430,17 +460,18 @@ class ActionController(QObject):
                 self._launch_app(phrase[5:].strip())
                 return
             if phrase == "scroll" or phrase.startswith("scroll "):
-                self.open_assistant(spoken=spoken, scroll=True)
+                direction = phrase.removeprefix("scroll ").strip()
+                self.open_assistant(spoken=spoken, scroll=direction if direction in {"up", "down"} else "pick")
                 return
             if phrase.startswith(("click ", "look for ")):
                 self.open_assistant(command, spoken=spoken, select_screen=True)
                 return
-            if phrase.startswith("ask "):
-                question = command[4:].strip()
-                self.open_assistant(question, spoken=spoken, select_screen=needs_screen(question))
+            question = command[4:].strip() if phrase.startswith("ask ") else command
+            if spoken and self._assistant is not None and self._assistant.continue_area(question):
+                self._panel.reject()
                 return
-            if needs_screen(command):
-                self.open_assistant(command, spoken=spoken, select_screen=True)
+            if phrase.startswith("ask ") or needs_screen(question):
+                self.open_assistant(question, spoken=spoken, select_screen=needs_screen(question))
                 return
             if spoken and command and self._keys.get("gemini"):
                 self.open_assistant(command, spoken=True)
@@ -448,6 +479,9 @@ class ActionController(QObject):
             self._panel.command.setText(text)
             self._render("Try “Open Music,” “Pause the timer,” or start a question with “Ask.”")
             return
+        self._present_action(action, spoken=spoken)
+
+    def _present_action(self, action, *, spoken):
         if action.kind == "show_time":
             self._render(self._timer_status())
             return
@@ -549,6 +583,9 @@ class ActionController(QObject):
         if self._shortcut:
             native.unregister_extra_shortcut(self._session_hwnd, native.ACTION_HOTKEY)
             self._shortcut = False
+        if self._circle_shortcut:
+            native.unregister_extra_shortcut(self._session_hwnd, native.ACTION_CIRCLE_HOTKEY)
+            self._circle_shortcut = False
         if self._session_hwnd is not None:
             import win32ts
             from pywintypes import error

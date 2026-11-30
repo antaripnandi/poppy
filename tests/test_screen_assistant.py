@@ -7,7 +7,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget
 import pytest
 
-from poppy.core.screen_assistant import parse_answer, question_payload
+from poppy.core.screen_assistant import parse_answer, parse_proposal, question_payload
 from poppy.ui import cursor_bubble, screen_assistant
 from poppy.ui.cursor_bubble import bubble_position
 
@@ -310,6 +310,85 @@ def test_spoken_question_uses_the_circled_area_without_uploading(monkeypatch, au
     assert assistant._picker is None
     assert assistant.preview.image == _frame().copy(QRect(20, 20, 80, 60))
     assert assistant.question.text() == "What is this button?"
+    assert assistant.share_area.isVisible()
+    assert not assistant.preview.isVisible()
+    assert not assistant.input_row.isVisible()
+    assistant.area_details.click()
+    assert assistant.preview.isVisible()
+
+
+def test_silent_circle_can_use_the_next_spoken_question(monkeypatch, audit_app):
+    parent = QWidget()
+    assistant = screen_assistant.ScreenAssistant(parent)
+    assistant.open_for("example", spoken=True)
+    monkeypatch.setattr(screen_assistant, "screen_snapshot", lambda _: (_frame(), (0, 0, 200, 120)))
+    assistant.select_ink(audit_app.primaryScreen().name(), QRect(20, 20, 80, 60))
+    assistant._after_hide()
+    assert assistant.status.text().startswith("What should I look for?")
+    assistant.interrupt_for_voice(keep_area=True)
+    assert assistant.continue_area("Why is that button disabled?")
+    assert assistant.question.text() == "Why is that button disabled?"
+    assert assistant.share_area.isVisible()
+
+
+def test_model_can_only_propose_known_actions_and_needs_confirmation():
+    from poppy.core.pomodoro import PomodoroManager
+    from poppy.ui.actions import ActionController
+
+    parent = QWidget()
+    parent._active_tab_names = ["Home"]
+    parent.pomodoro = PomodoroManager(parent=parent)
+    controller = ActionController(parent, lambda _: pytest.fail("Tab must be enabled"))
+    controller.configure({})
+    controller.open()
+    controller.open_assistant()
+    assert parse_proposal('{"action":"run_command","value":"anything"}') is None
+    controller._assistant._proposed(parse_proposal('{"action":"tab","value":"Music"}'))
+    assert controller._assistant.status.text() == "That action is unavailable."
+    controller._assistant._proposed(parse_proposal('{"action":"start","value":""}'))
+    assert not parent.pomodoro.is_running
+    assert controller._panel.confirm.isVisible()
+    controller.confirm()
+    assert parent.pomodoro.is_running
+
+
+def test_talk_and_circle_use_separate_hotkeys(monkeypatch):
+    from poppy.ui import actions
+
+    parent = QWidget()
+    controller = actions.ActionController(parent, lambda _: None)
+    controller.configure({})
+    controller._shortcut = controller._circle_shortcut = True
+    started = []
+    monkeypatch.setattr(actions.native, "hold_shortcut_down", lambda _: True)
+    monkeypatch.setattr(actions.native, "action_circle_down", lambda: True)
+    monkeypatch.setattr(controller, "_start_voice", lambda **options: started.append(options))
+    assert controller.handle_shortcut(actions.native.ACTION_HOTKEY)
+    assert controller.handle_shortcut(actions.native.ACTION_CIRCLE_HOTKEY)
+    assert started == [{"hold": True, "circle": False}, {"hold": True, "circle": True}]
+
+
+def test_directional_voice_scroll_does_not_open_a_picker(monkeypatch, audit_app):
+    from poppy.ui.actions import ActionController
+
+    parent = QWidget()
+    parent._active_tab_names = []
+    controller = ActionController(parent, lambda _: None)
+    controller.configure({})
+    controller.open()
+    point = audit_app.primaryScreen().geometry().center()
+    monkeypatch.setattr(screen_assistant, "QCursor", SimpleNamespace(pos=lambda: point))
+    monkeypatch.setattr(screen_assistant, "monitor_bounds", lambda _: (0, 0, 800, 800))
+    monkeypatch.setattr(screen_assistant, "screen_snapshot", lambda _: pytest.fail("Scrolling needs no screenshot"))
+    monkeypatch.setattr(screen_assistant, "pointer_window", lambda *_: (11, 22, 33))
+    sent = []
+    monkeypatch.setattr(screen_assistant, "send_pointer_action", lambda *args: sent.append(args) or True)
+    controller.submit("Scroll down.", spoken=True)
+    assistant = controller._assistant
+    assistant._after_hide()
+    assert sent == [("down", point.x(), point.y(), (11, 22, 33))]
+    assert not assistant.isVisible()
+    assert assistant._picker is None
 
 
 def test_follow_up_sends_previous_text_turn_with_roles():

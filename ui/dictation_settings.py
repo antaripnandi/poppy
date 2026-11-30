@@ -37,7 +37,7 @@ class DictationSettings(QWidget):
         self.voice_editing = ToggleSwitch()
         layout.addWidget(SettingRow("Edit Mode", "Select text and press Ctrl+Alt+Shift+E. Repeat to finish.", self.voice_editing))
         self.actions_shortcut = ToggleSwitch()
-        layout.addWidget(SettingRow("Actions shortcut", "Hold Ctrl+Alt+A to speak a command to Poppy.", self.actions_shortcut))
+        layout.addWidget(SettingRow("Actions shortcut", "Hold Ctrl+Alt+A to talk or Ctrl+Alt+Shift+A to circle an area.", self.actions_shortcut))
         self.shortcut = QLabel()
         self.shortcut.setTextFormat(Qt.TextFormat.PlainText)
         set_widget_style(self.shortcut, "color: #9ca3a5; font-size: 11px;")
