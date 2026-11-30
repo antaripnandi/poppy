@@ -16,6 +16,7 @@ from poppy.core import dictation_windows as native
 from poppy.core import live_desktop as desktop
 from poppy.core.desktop_actions import active_window_title, browser_tabs, foreground_window
 from poppy.core.live_conversation import LiveConversation
+from poppy.core.live_history import LiveHistory
 from poppy.core.live_tools import (
     TOOLS, Research, arguments, declarations, find_file, local_permission, needs_opened_editor, public_url,
     request_failure, weather,
@@ -88,6 +89,8 @@ class LiveBubble(CursorBubble):
             sources = menu.addMenu("Sources")
             for url, title in controller._pending_urls.items():
                 sources.addAction(title.replace("&", "&&"), lambda link=url: QDesktopServices.openUrl(QUrl(link)))
+        if controller._history is not None:
+            menu.addAction("Clear saved conversation", controller.clear_history)
         menu.addSeparator()
         menu.addAction("Hang up", controller.hang_up)
         menu.exec(event.globalPos())
@@ -112,6 +115,9 @@ class LiveAssistant(QObject):
         self._bubble = None
         self._picker = None
         self._active = False
+        self._history = None
+        self._recorded_turn = False
+        self._pending_recycle = None
         self._muted = False
         self._voice_open = False
         self._device_refresh = QTimer(self, interval=180, singleShot=True)
@@ -141,6 +147,9 @@ class LiveAssistant(QObject):
         self._capture_focus()
         self._speech = self._reply = ""
         self._new_turn = True
+        self._history = LiveHistory() if config.get("live_remember", False) else None
+        self._recorded_turn = False
+        self._pending_recycle = None
         self._window = self._edit = self._file = None
         self._named_destination = False
         self._pending_urls = {}
@@ -171,7 +180,8 @@ class LiveAssistant(QObject):
             roman=config.get("output_script") == "roman",
             idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3,
             input_id=bytes(self._devices.defaultAudioInput().id()),
-            output_device=self._devices.defaultAudioOutput())
+            output_device=self._devices.defaultAudioOutput(),
+            history=self._history.exchanges if self._history is not None else ())
         worker.moveToThread(thread)
         self.send_audio_devices.connect(worker.update_audio_devices)
         thread.started.connect(worker.start, Qt.ConnectionType.QueuedConnection)
@@ -199,6 +209,17 @@ class LiveAssistant(QObject):
         thread.finished.connect(worker.deleteLater, Qt.ConnectionType.DirectConnection)
         thread.finished.connect(self._thread_finished)
         thread.start()
+
+    @Slot()
+    def clear_history(self):
+        if self._history is None:
+            return
+        try:
+            self._history.clear()
+        except OSError:
+            self._status("Couldn’t clear saved conversation")
+            return
+        self.hang_up()
 
     @Slot()
     def _queue_device_refresh(self):
@@ -303,6 +324,7 @@ class LiveAssistant(QObject):
         if self._active and not self._muted:
             self._voice_open = speaking
             if speaking:
+                self._capture_focus()
                 self._cancel_all(reply=False)
                 self._speech = self._reply = ""
                 self._new_turn = True
@@ -323,6 +345,7 @@ class LiveAssistant(QObject):
                 self._named_destination = False
                 self._file = None
                 self._call_count = 0
+                self._recorded_turn = False
                 self._new_turn = False
             self._speech = self._merge_caption(self._speech, text)
             self._action_at = time.monotonic()
@@ -331,6 +354,7 @@ class LiveAssistant(QObject):
                 self.hang_up()
                 return
             if phrase in {"stop", "stop working", "cancel that", "cancel task"}:
+                self._pending_recycle = None
                 self._cancel_all(reply=True)
                 self._speech = ""
                 self._status("Task canceled")
@@ -354,6 +378,9 @@ class LiveAssistant(QObject):
 
     @Slot()
     def _turn_complete(self):
+        if (self._history is not None and not self._voice_open
+                and self._history.record(self._speech, self._reply, replace=self._recorded_turn)):
+            self._recorded_turn = True
         self._new_turn = True
         if self._jobs or self._waiting:
             self._status("Working")
@@ -368,6 +395,7 @@ class LiveAssistant(QObject):
     @Slot()
     def _reset_connection(self):
         self._voice_open = False
+        self._pending_recycle = None
         self._interrupted()
         self._focus = self._foreground = self._window = None
 
@@ -397,7 +425,7 @@ class LiveAssistant(QObject):
                 return
             self._seen.add(identifier)
             args = arguments(name, raw.get("args", {}), self._tavily)
-            call = Call(identifier, name, args, Event(), time.monotonic() + 1.0)
+            call = Call(identifier, name, args, Event(), time.monotonic() + 3.0)
             if args is None or len(self._waiting) + len(self._jobs) >= 6:
                 self._result(call, {"error": "invalid_or_excess_tool_call"})
             else:
@@ -422,7 +450,8 @@ class LiveAssistant(QObject):
                 continue
             self._waiting.pop(identifier)
             if not allowed:
-                self._result(call, {"error": "tool_not_authorized_by_current_speech"})
+                error = "voice_request_not_heard" if not self._speech or self._voice_open else "voice_request_did_not_match_tool"
+                self._result(call, {"error": error})
                 continue
             if self._call_count >= 12:
                 self._result(call, {"error": "turn_tool_limit"})
@@ -430,7 +459,7 @@ class LiveAssistant(QObject):
             self._call_count += 1
             mutating = call.name in {"insert_text", "revise_text", "undo_edit", "open_app", "open_page",
                                      "switch_window", "open_file", "poppy_tab", "focus_timer", "switch_browser_tab",
-                                     "scroll_window", "media_playback"}
+                                     "scroll_window", "media_playback", "close_window", "move_pointer", "confirm_recycle"}
             effect = "edit" if call.name in {"insert_text", "revise_text", "undo_edit"} else (
                 call.name, tuple(sorted(call.args.items())))
             if mutating and effect in self._performed:
@@ -453,6 +482,15 @@ class LiveAssistant(QObject):
         if name == "end_session":
             self.hang_up()
             return
+        recycle_target = None
+        if name == "prepare_recycle":
+            self._pending_recycle = None
+        if name == "confirm_recycle":
+            pending, self._pending_recycle = self._pending_recycle, None
+            if pending is None or time.monotonic() >= pending[1]:
+                self._result(call, {"error": "no_pending_file_to_recycle"})
+                return
+            recycle_target = pending[0]
         if name == "poppy_tab":
             tab = next((tab for tab in self._notch._active_tab_names if tab.casefold() == args["tab"].casefold()), None)
             if tab:
@@ -496,7 +534,7 @@ class LiveAssistant(QObject):
 
             pythoncom.CoInitialize()
             try:
-                result, local = self._run_tool(call, foreground, focus, window, edit, file, research, urls)
+                result, local = self._run_tool(call, foreground, focus, window, edit, file, research, urls, recycle_target)
             except Exception as error:
                 result, local = {"error": request_failure(error)}, None
                 _LOG.debug("Live tool %s failed (%s)", name, type(error).__name__)
@@ -510,7 +548,7 @@ class LiveAssistant(QObject):
 
         Thread(target=run, name=f"Poppy Live {name}", daemon=True).start()
 
-    def _run_tool(self, call, foreground, focus, window, last_edit, file, research, urls):
+    def _run_tool(self, call, foreground, focus, window, last_edit, file, research, urls, recycle_target):
         name, args, cancel = call.name, call.args, call.cancelled
         if cancel.is_set():
             return {"error": "cancelled"}, None
@@ -525,6 +563,14 @@ class LiveAssistant(QObject):
             return desktop.open_registered_app(args["app"], cancel)
         if name == "switch_window":
             return desktop.switch_window(args["title"], cancel)
+        if name == "close_window":
+            return desktop.close_window(args["name"], cancel), None
+        if name == "move_pointer":
+            return desktop.move_pointer(args["direction"], cancel), None
+        if name == "prepare_recycle":
+            return desktop.prepare_recycle(args["name"], args["folder"])
+        if name == "confirm_recycle":
+            return desktop.recycle_file(recycle_target, cancel), None
         if name == "open_page":
             url = public_url(args["url"])
             if not url or cancel.is_set():
@@ -570,6 +616,9 @@ class LiveAssistant(QObject):
                 self._edit = local if call.name != "undo_edit" else None
             elif call.name == "find_file":
                 self._file = local
+            elif call.name == "prepare_recycle":
+                self._pending_recycle = local, time.monotonic() + 35
+                self._status("Confirm recycle")
         if result.get("sources"):
             self._show_sources(result["sources"])
         self._result(call, result)
@@ -608,6 +657,7 @@ class LiveAssistant(QObject):
     @Slot()
     def hang_up(self):
         self._start_pending = None
+        self._pending_recycle = None
         self._device_refresh.stop()
         self._dismiss_status.stop()
         if not self._active:
@@ -636,6 +686,7 @@ class LiveAssistant(QObject):
             self._bubble.present()
             self._dismiss_status.start()
         self._speech = self._reply = ""
+        self._pending_recycle = None
         self._edit = self._file = self._window = self._research = None
 
     @Slot()

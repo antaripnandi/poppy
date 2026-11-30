@@ -10,7 +10,8 @@ from shiboken6 import isValid
 from poppy.core import live_conversation as live
 from poppy.core import live_desktop as desktop
 from poppy.core import live_tools as tools
-from poppy.ui.live_assistant import LiveAssistant, LiveBubble
+from poppy.core.live_history import LiveHistory
+from poppy.ui.live_assistant import Call, LiveAssistant, LiveBubble
 
 
 def test_live_setup_keeps_speech_and_background_tools_in_the_same_session():
@@ -23,6 +24,31 @@ def test_live_setup_keeps_speech_and_background_tools_in_the_same_session():
     specs = {tool["name"]: tool for tool in setup["tools"][0]["functionDeclarations"]}
     assert specs["search_web"]["behavior"] == "NON_BLOCKING"
     assert "behavior" not in specs["insert_text"]
+
+
+def test_history_is_encrypted_and_seeded_before_mic_on_a_new_session(audit_app, monkeypatch):
+    history = LiveHistory()
+    history.clear()
+    assert history.record("My project name is Copper Tangerine.", "I will remember that name.")
+    assert b"Copper Tangerine" not in history.path.read_bytes()
+    restored = LiveHistory()
+    assert restored.exchanges == history.exchanges
+
+    setup = live.setup_message([], seed_history=True)["setup"]
+    assert setup["historyConfig"] == {"initialHistoryInClientContent": True}
+    assert "historyConfig" not in live.setup_message([], "resume", seed_history=True)["setup"]
+    worker = live.LiveConversation("example", [], history=restored.exchanges)
+    worker._started = time.monotonic()
+    sequence = []
+    monkeypatch.setattr(worker, "_send", lambda payload: sequence.append(payload) or True)
+    monkeypatch.setattr(worker, "_open_mic", lambda: sequence.append("mic"))
+    worker._event({"setupComplete": {}})
+    content = sequence[0]["clientContent"]
+    assert content["turnComplete"]
+    assert [turn["role"] for turn in content["turns"]] == ["user", "model"]
+    assert sequence[1:] == ["mic"]
+    restored.clear()
+    assert LiveHistory().exchanges == []
 
 
 def test_interruption_discards_queued_and_same_message_audio(audit_app, monkeypatch):
@@ -154,6 +180,74 @@ def test_tools_check_target_against_current_speech():
     assert tools.arguments("open_app", {"app": "Terminal", "cmd": "something"}, False) is None
 
 
+def test_named_tools_require_matching_live_requests_and_confirm_recycling():
+    options = {"prior_urls": set(), "prior_file": None}
+    for name, args, speech in [
+        ("close_window", {"name": "Notepad"}, "Close the Notepad"),
+        ("move_pointer", {"direction": "center"}, "Move the cursor to the centre"),
+        ("open_app", {"app": "Discord"}, "Open Discord and write hi"),
+        ("insert_text", {"text": "Hi"}, "Open Discord and write hi"),
+        ("insert_text", {"text": "Hi"}, "Write hi"),
+        ("revise_text", {"expected": "@sentence", "text": ""}, "Delete this sentence"),
+        ("prepare_recycle", {"name": "dummy.txt", "folder": "downloads"}, "Delete dummy dot txt from Downloads"),
+        ("confirm_recycle", {}, "Confirm recycle"),
+    ]:
+        assert tools.arguments(name, args, False) == args
+        assert tools.local_permission(name, args, speech, **options)
+        assert not tools.local_permission(name, args, "What is the weather?", **options)
+    assert not tools.local_permission("confirm_recycle", {}, "Yes, close Notepad", **options)
+    assert not tools.local_permission("revise_text", {"expected": "@sentence", "text": ""},
+                                      "Delete the file from Downloads", **options)
+
+
+def test_recycle_preparation_binds_an_exact_regular_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(desktop, "personal_folder", lambda _: tmp_path)
+    path = tmp_path / "dummy.txt"
+    path.write_text("safe fixture", encoding="utf-8")
+    result, target = desktop.prepare_recycle("dummy.txt", "Downloads")
+    assert result["confirmation_required"] and target.path == path and path.exists()
+    assert desktop.prepare_recycle("*.txt", "Downloads")[1] is None
+    assert desktop.prepare_recycle("../dummy.txt", "Downloads")[1] is None
+    path.write_text("updated fixture", encoding="utf-8")
+    assert desktop.recycle_file(target, Event())["error"] == "file_changed_or_cancelled"
+    assert path.exists()
+
+
+def test_sentence_span_uses_selection_or_caret_and_keeps_adjacent_sentences():
+    text = "Keep the first. Remove the middle. Keep the last."
+    target = (1, 2)
+    editor = desktop.Editor(target, (1, 3), "Test", text, (23, 23))
+    begin, end, replacement, *_ = desktop._change_span(editor, "revise_text", "", "@sentence", None)
+    assert desktop._slice_text(text, begin, end) == "Remove the middle."
+    assert replacement == ""
+    assert desktop._change_span(editor, "revise_text", "", "@selection", None)["error"] == "select_the_text_to_revise"
+
+def test_discord_write_targets_the_composer_and_verifies_the_draft(monkeypatch):
+    window = (10, 20)
+    composer = (10, 30, (7, 4))
+    state = [desktop.Editor((10, 30, (7, 3)), window, "Discord", "", (0, 0))]
+    typed = []
+    monkeypatch.setattr(desktop, "foreground_window", lambda: window)
+    monkeypatch.setattr(desktop, "_focused_editor", lambda: state[0])
+    monkeypatch.setattr(desktop.live_accessibility, "discord_window", lambda _: True)
+    monkeypatch.setattr(desktop.live_accessibility, "is_discord_composer", lambda target: target == composer)
+
+    def focus(window, cancel):
+        state[0] = desktop.Editor(composer, window, "Discord", "", (0, 0))
+        return True
+
+    def write(text, expected):
+        assert expected == composer
+        typed.append(text)
+        state[0] = desktop.Editor(composer, window, "Discord", text, (len(text), len(text)))
+        return True
+
+    monkeypatch.setattr(desktop.live_accessibility, "focus_discord_composer", focus)
+    monkeypatch.setattr(desktop, "type_in_field", write)
+    result, last = desktop.write_editor("insert_text", "hi", None, composer[:2], None, None, Event())
+    assert typed == ["hi"] and result["verified"] and last.document.target == composer
+
+
 def test_insert_and_multiple_precise_edits_keep_the_document_span(monkeypatch):
     context = (10, 11), (10, 12), "Test"
     state = [desktop.Editor(*context, "Keep 🌷. ", (9, 9))]
@@ -196,6 +290,7 @@ def _controller():
     controller._tavily = False
     controller._seen, controller._performed = set(), set()
     controller._pending_urls = {}
+    controller._research = None
     controller._action_at = 0
     controller._call_count = 0
     controller._file = controller._focus = controller._foreground = controller._window = controller._edit = None
@@ -236,5 +331,28 @@ def test_canceled_or_unverified_destination_never_writes_to_old_editor(audit_app
     assert job.cancelled.is_set()
     assert controller._window is None
     assert len(responses) == 1
+    controller.hang_up()
+    parent.close()
+
+
+def test_recycle_confirmation_is_consumed_once(audit_app, monkeypatch):
+    from poppy.ui import live_assistant as ui
+
+    parent, controller = _controller()
+    responses, executed = [], []
+    controller.send_response.connect(responses.append)
+    controller._pending_recycle = "exact fixture", time.monotonic() + 30
+    controller._caption("You", "Confirm recycle")
+    monkeypatch.setattr(ui, "Thread", lambda target, **_: SimpleNamespace(start=target))
+
+    def run(*args):
+        executed.append(args[-1])
+        return {"verified": True}, None
+
+    monkeypatch.setattr(controller, "_run_tool", run)
+    controller._calls([{"id": "1", "name": "confirm_recycle", "args": {}}])
+    controller._dispatch(Call("2", "confirm_recycle", {}, Event(), time.monotonic() + 1))
+    assert executed == ["exact fixture"]
+    assert responses[-1]["response"]["error"] == "no_pending_file_to_recycle"
     controller.hang_up()
     parent.close()

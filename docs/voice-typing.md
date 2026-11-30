@@ -65,6 +65,10 @@ Gemini receives microphone audio and sends back spoken audio throughout the acti
 
 Try “What’s the weather in Siliguri?”, “Open Windows Terminal,” or “Open Notepad and write ‘I’ll send the notes tomorrow.’” Follow up with “Change tomorrow to Friday.” The app checks the document again before revising it. Direct edits require a supported Windows edit control and a verified target. If Windows blocks foreground activation or the editor cannot be verified, Poppy reports the result.
 
+Try “Delete this sentence” with the cursor in a sentence, “Close Notepad,” or “Move the mouse left.” For a Discord draft, open a conversation and say “Write hi.” Name the exact file and one of your Windows personal folders to recycle it, such as “Delete notes.txt from Downloads.” Poppy asks you to say “Confirm recycle” before moving that file.
+
+Enable **Remember Live conversation** to restore recent completed exchanges after hanging up or restarting. Poppy stores up to 32 exchanges as encrypted text on this PC and sends them to Gemini when a new call starts. Right-click the Live pill and choose **Clear saved conversation** to erase the local transcript and end the current call.
+
 Add a [Tavily key](https://app.tavily.com/) under **Web research** for search and extraction with clickable sources. Windows encrypts the saved key. Without Tavily, Poppy requests Google Search grounding in the live session, subject to your Gemini project’s quota. Weather uses Open-Meteo and leaves the saved dashboard city alone.
 
 Poppy tries Windows echo cancellation on the default audio devices. Enable **Interrupt with headphones** when wearing headphones to use that mode. If Windows echo cancellation is unavailable, Poppy prompts you to wait until it finishes speaking. **Share screen area** sends one crop you choose. Tab listing and activation depend on what the browser exposes to Windows accessibility.

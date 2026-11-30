@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import stat
 import time
 
 import psutil
@@ -14,7 +15,8 @@ import win32process
 from pywintypes import error as WindowsError
 
 from poppy.core import dictation_windows as native
-from poppy.core.desktop_actions import foreground_window, launch_app, shell_app
+from poppy.core import live_accessibility
+from poppy.core.desktop_actions import foreground_window, launch_app, shell_app, type_in_field
 from poppy.core.system_features import AppLauncherIndexer, current_desktop_windows
 
 
@@ -34,7 +36,17 @@ _APP_EXES = {"windows terminal": {"windowsterminal", "wt"}, "notepad": {"notepad
 
 
 def _app_window(label):
-    names = _APP_EXES.get(words(label), {words(label).replace(" ", "")})
+    candidates = _app_windows(label)
+    active = foreground_window()
+    for window, title in candidates:
+        if window == active:
+            return window, title
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _app_windows(label):
+    label = _APP_ALIASES.get(words(label), words(label))
+    names = _APP_EXES.get(label, {label.replace(" ", "")})
     candidates = []
     for hwnd, title in current_desktop_windows():
         try:
@@ -44,11 +56,7 @@ def _app_window(label):
             continue
         if process_name in names:
             candidates.append(((hwnd, pid), title))
-    active = foreground_window()
-    for window, title in candidates:
-        if window == active:
-            return window, title
-    return candidates[0] if len(candidates) == 1 else None
+    return candidates
 
 
 def _activate(window):
@@ -106,6 +114,131 @@ def switch_window(title, cancel):
     if cancel.is_set() or not _activate(window):
         return {"error": "focus_not_verified"}, None
     return {"verified": True, "title": label[:160]}, window
+
+
+def close_window(name, cancel):
+    """Request a normal window close so the app can handle unsaved work."""
+    matches = _app_windows(name)
+    if not matches:
+        matches = [((hwnd, win32process.GetWindowThreadProcessId(hwnd)[1]), title)
+                   for hwnd, title in current_desktop_windows() if words(title) == words(name)]
+    if len(matches) != 1:
+        return {"error": "ambiguous_window", "windows": [title[:120] for _, title in matches[:5]]} if matches else {
+            "error": "window_not_found"}
+    (hwnd, pid), title = matches[0]
+    if (cancel.is_set() or not win32gui.IsWindow(hwnd)
+            or win32process.GetWindowThreadProcessId(hwnd)[1] != pid
+            or win32gui.GetWindowText(hwnd) != title):
+        return {"error": "window_changed"}
+    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    for _ in range(25):
+        if not win32gui.IsWindow(hwnd):
+            return {"verified": True, "closed_window": title[:120]}
+        if cancel.wait(0.1):
+            return {"error": "close_requested_unverified", "do_not_retry": True}
+    return {"error": "close_requested_unverified", "window": title[:120],
+            "detail": "The app may be waiting for a save prompt.", "do_not_retry": True}
+
+
+def move_pointer(direction, cancel):
+    import win32api
+    from poppy.core.screen_assistant import send_pointer_action
+
+    start_x, start_y = win32api.GetCursorPos()
+    monitor = win32api.MonitorFromPoint((start_x, start_y), 2)
+    left, top, right, bottom = win32api.GetMonitorInfo(monitor)["Monitor"]
+    offset = {"left": (-180, 0), "right": (180, 0), "up": (0, -180), "down": (0, 180)}
+    if direction == "center":
+        x, y = (left + right) // 2, (top + bottom) // 2
+    elif direction in offset:
+        dx, dy = offset[direction]
+        x = max(left, min(right - 1, start_x + dx))
+        y = max(top, min(bottom - 1, start_y + dy))
+    else:
+        return {"error": "unknown_pointer_direction"}
+    if cancel.is_set() or not send_pointer_action("move", x, y):
+        return {"error": "pointer_unavailable"}
+    for _ in range(5):
+        current_x, current_y = win32api.GetCursorPos()
+        if abs(current_x - x) <= 1 and abs(current_y - y) <= 1:
+            return {"verified": True, "pointer": direction}
+        if cancel.wait(0.02):
+            break
+    return {"error": "pointer_move_unverified", "do_not_retry": True}
+
+
+_PERSONAL_FOLDERS = {
+    "desktop": "Desktop", "downloads": "Downloads", "documents": "Documents",
+    "pictures": "Pictures", "music": "Music", "videos": "Videos",
+}
+
+
+def personal_folder(name):
+    from win32com.shell import shell, shellcon
+
+    label = _PERSONAL_FOLDERS.get(name.casefold())
+    return Path(shell.SHGetKnownFolderPath(getattr(shellcon, f"FOLDERID_{label}"), 0, None)) if label else None
+
+
+@dataclass(frozen=True)
+class RecycleTarget:
+    path: Path
+    identity: tuple
+
+
+def _file_identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+
+def prepare_recycle(name, folder):
+    if (any(char in name for char in '/\\:*?<>|"') or name in {".", ".."}
+            or name.endswith((".", " ")) or any(ord(char) < 32 for char in name)):
+        return {"error": "use_exact_file_name"}, None
+    root = personal_folder(folder)
+    if root is None:
+        return {"error": "choose_personal_folder", "folders": list(_PERSONAL_FOLDERS.values())}, None
+    root = root.resolve()
+    path = root / name
+    try:
+        identity = _file_identity(path)
+    except FileNotFoundError:
+        return {"error": "file_not_found", "folder": folder}, None
+    if identity is None:
+        return {"error": "choose_one_regular_file"}, None
+    return {"confirmation_required": True, "file": path.name, "folder": _PERSONAL_FOLDERS[folder.casefold()],
+            "say": "confirm recycle"}, RecycleTarget(path, identity)
+
+
+def recycle_file(target, cancel):
+    import pythoncom
+    import win32file
+    from win32com.shell import shell, shellcon
+
+    path = target.path
+    if win32file.GetDriveType(path.anchor) != win32con.DRIVE_FIXED:
+        return {"error": "recycle_bin_unavailable"}
+    try:
+        current = _file_identity(path)
+    except FileNotFoundError:
+        current = None
+    if current != target.identity or cancel.is_set():
+        return {"error": "file_changed_or_cancelled"}
+    operation = pythoncom.CoCreateInstance(shell.CLSID_FileOperation, None, pythoncom.CLSCTX_INPROC_SERVER,
+                                          shell.IID_IFileOperation)
+    recycle_on_delete, warn_on_permanent_delete = 0x00080000, 0x4000
+    operation.SetOperationFlags(recycle_on_delete | warn_on_permanent_delete | shellcon.FOF_ALLOWUNDO
+                                | shellcon.FOF_SILENT | shellcon.FOF_NOERRORUI | shellcon.FOFX_EARLYFAILURE)
+    item = shell.SHCreateItemFromParsingName(str(path), None, shell.IID_IShellItem)
+    operation.DeleteItem(item, None)
+    if cancel.is_set() or _file_identity(path) != target.identity:
+        return {"error": "file_changed_or_cancelled"}
+    operation.PerformOperations()
+    if operation.GetAnyOperationsAborted() or path.exists():
+        return {"error": "recycle_unverified", "do_not_retry": True}
+    return {"verified": True, "recycled_file": path.name}
 
 
 @dataclass(frozen=True)
@@ -170,53 +303,145 @@ def _edit_content(text, multiline):
     return all(char.isprintable() or multiline and char in "\r\n" for char in text)
 
 
-def write_editor(kind, text, expected, focus_at_speech, authorized_window, last, cancel):
+def _focused_editor():
     editor = _native_editor()
-    if editor is None:
-        return {"error": "verified_editor_unavailable"}, None
-    if (authorized_window != editor.window and focus_at_speech != editor.target
-            and not (last and last.document.target == editor.target and kind != "insert_text")):
-        return {"error": "editor_changed"}, None
+    if editor is not None:
+        return editor
+    window, focus = foreground_window(), native.focused_target()
+    if not window or not focus or focus[0][0] != window[0] or not focus[0][2] or window[1] == os.getpid():
+        return None
+    contents = live_accessibility.read_editor(focus[0])
+    if contents is None:
+        return None
+    return Editor(focus[0], window, win32gui.GetWindowText(window[0]), *contents)
+
+
+def _same_document(actual, previous):
+    return (actual.target, actual.window, actual.title, actual.text) == (
+        previous.target, previous.window, previous.title, previous.text)
+
+
+def _sentence_at(text, offset):
+    caret = len(_slice_text(text, 0, offset))
+    for match in re.finditer(r"[^\s.!?।][^\r\n]*?(?:[.!?।]+[”’\"']?(?=\s|$)|(?=\r?\n|$))", text):
+        if match.start() <= caret <= match.end():
+            return _units(text[:match.start()]), _units(text[:match.end()])
+    return None
+
+
+def _change_span(editor, kind, text, expected, last):
+    if editor.selection is None:
+        return {"error": "select_where_to_edit"}
     start, end = editor.selection
-    block_start, block_left, block_right = start, "", ""
-    if kind != "insert_text" and last:
-        previous = last.document
-        if (previous.target, previous.window, previous.title, previous.text) != (
-                editor.target, editor.window, editor.title, editor.text):
-            return {"error": "last_edit_changed"}, None
-        if kind == "undo_edit":
-            start, end = last.offset, last.offset + _units(last.after)
-            text = last.before
-        else:
-            # Find a unique literal inside the last insertion only.
-            if not expected or last.block.count(expected) != 1:
-                return {"error": "requested_text_not_unique_in_last_edit"}, None
-            block_start = last.block_start
-            block_left, block_right = last.block.split(expected, 1)
-            start = block_start + _units(block_left)
+    stable_last = last is not None and _same_document(editor, last.document)
+    if kind == "undo_edit":
+        if not stable_last:
+            return {"error": "last_edit_changed"}
+        return last.offset, last.offset + _units(last.after), last.before, last.offset, "", ""
+    if kind == "revise_text":
+        selected = _slice_text(editor.text, start, end)
+        if selected and expected in {selected, "@selection", "@sentence"}:
+            pass
+        elif expected == "@selection":
+            return {"error": "select_the_text_to_revise"}
+        elif expected == "@sentence":
+            sentence = _sentence_at(editor.text, start)
+            if sentence is None:
+                return {"error": "place_caret_inside_sentence"}
+            start, end = sentence
+        elif expected == "@last":
+            if not stable_last or not last.block:
+                return {"error": "last_edit_changed"}
+            start, end = last.block_start, last.block_start + _units(last.block)
+        elif stable_last and expected and last.block.count(expected) == 1:
+            left, right = last.block.split(expected, 1)
+            start = last.block_start + _units(left)
+            return start, start + _units(expected), text, last.block_start, left, right
+        elif expected and editor.text.count(expected) == 1:
+            start = _units(editor.text.split(expected, 1)[0])
             end = start + _units(expected)
-    elif kind != "insert_text" and (kind == "undo_edit" or start == end
-                                     or expected != _slice_text(editor.text, start, end)):
-        return {"error": "select_the_text_to_revise"}, None
+        else:
+            return {"error": "select_the_text_to_revise"}
+    return start, end, text, start, "", ""
+
+
+def _replace_accessible(editor, start, end, text, before, cancel):
+    if (start, end) != editor.selection and (
+            not before or editor.text.count(before) != 1 or
+            not live_accessibility.select_text(editor.target, before, cancel)):
+        return False
+    current = _focused_editor()
+    if not current or not _same_document(current, editor) or current.selection != (start, end) or cancel.is_set():
+        return False
+    if text:
+        return type_in_field(text, editor.target)
+    if start == end or native.modifiers_down():
+        return False
+    keys = (native._Input * 2)(*(native._Input(
+        1, native._InputData(key=native._KeyInput(win32con.VK_DELETE, 0, flag, 0, 0))) for flag in (0, 2)))
+    if cancel.is_set() or native._focused_window() != editor.target[:2]:
+        return False
+    user = native._user32()
+    sent = user.SendInput(2, keys, ct.sizeof(native._Input))
+    if sent == 1:
+        user.SendInput(1, ct.byref(keys[1]), ct.sizeof(native._Input))
+    return sent == 2
+
+
+def write_editor(kind, text, expected, focus_at_speech, authorized_window, last, cancel):
+    editor = _focused_editor()
+    window = foreground_window()
+    voice_window = focus_at_speech[0] if focus_at_speech else None
+    discord = (kind == "insert_text" and window and (window == authorized_window or window[0] == voice_window)
+               and live_accessibility.discord_window(window))
+    if discord and (editor is None or not live_accessibility.is_discord_composer(editor.target)):
+        if not live_accessibility.focus_discord_composer(window, cancel):
+            return {"error": "focus_discord_message_box"}, None
+        authorized_window = window
+        editor = _focused_editor()
+        if editor is None or not live_accessibility.is_discord_composer(editor.target):
+            return {"error": "focus_discord_message_box"}, None
+    if editor is None:
+        return {"error": "focus_discord_message_box" if discord else "focus_an_editable_field"}, None
+    if (authorized_window != editor.window and focus_at_speech != editor.target[:2]
+            and not (last and _same_document(editor, last.document) and kind != "insert_text")):
+        return {"error": "editor_changed"}, None
+    change = _change_span(editor, kind, text, expected, last)
+    if isinstance(change, dict):
+        return change, None
+    start, end, text, block_start, block_left, block_right = change
     hwnd = editor.target[1]
-    multiline = bool(win32gui.GetWindowLong(hwnd, -16) & win32con.ES_MULTILINE)
-    if not _edit_content(text, multiline):
+    accessible = len(editor.target) == 3
+    multiline = not accessible and bool(win32gui.GetWindowLong(hwnd, -16) & win32con.ES_MULTILINE)
+    if not _edit_content(text, multiline) or (accessible and len(text) > 500):
         return {"error": "unsupported_text_or_editor_format"}, None
     before = _slice_text(editor.text, start, end)
     left, right = _slice_text(editor.text, 0, start), _slice_text(editor.text, end, _units(editor.text))
-    if cancel.is_set() or _native_editor() != editor:
+    if cancel.is_set() or _focused_editor() != editor:
         return {"error": "editor_changed"}, None
-    if (start, end) != editor.selection:
-        _message(hwnd, 0x00B1, start, end)  # EM_SETSEL
-    verified_selection = Editor(editor.target, editor.window, editor.title, editor.text, (start, end))
-    if cancel.is_set() or _native_editor() != verified_selection:
-        return {"error": "selection_changed"}, None
-    buffer = ct.create_unicode_buffer(text)
-    try:
-        _message(hwnd, 0x00C2, 1, ct.addressof(buffer))  # EM_REPLACESEL, retain native undo.
-    except OSError:
-        return {"error": "edit_unverified", "do_not_retry": True}, None
-    after = _native_editor()
+    if accessible:
+        if not _replace_accessible(editor, start, end, text, before, cancel):
+            return {"error": "edit_input_unverified", "do_not_retry": True}, None
+        expected_text = left + text + right
+        after = None
+        for _ in range(12):
+            after = _focused_editor()
+            if after and after.text == expected_text:
+                break
+            if cancel.wait(0.04):
+                break
+    else:
+        if (start, end) != editor.selection:
+            _message(hwnd, 0x00B1, start, end)  # EM_SETSEL
+        verified_selection = Editor(editor.target, editor.window, editor.title, editor.text, (start, end))
+        if cancel.is_set() or _native_editor() != verified_selection:
+            return {"error": "selection_changed"}, None
+        buffer = ct.create_unicode_buffer(text)
+        try:
+            _message(hwnd, 0x00C2, 1, ct.addressof(buffer))  # EM_REPLACESEL, retain native undo.
+        except OSError:
+            return {"error": "edit_unverified", "do_not_retry": True}, None
+        after = _native_editor()
     if (not after or after.target != editor.target or after.window != editor.window
             or after.text.replace("\r\n", "\n").replace("\r", "\n") !=
             (left + text + right).replace("\r\n", "\n").replace("\r", "\n")):

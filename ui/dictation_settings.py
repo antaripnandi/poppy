@@ -43,6 +43,10 @@ class DictationSettings(QWidget):
         self.live_assistant = ToggleSwitch()
         layout.addWidget(SettingRow("Live conversation", "Press Ctrl+Alt+A once to start Gemini voice. Press again to hang up.",
                                     self.live_assistant))
+        self.live_remember = ToggleSwitch()
+        layout.addWidget(SettingRow("Remember Live conversation",
+                                    "Save recent transcripts encrypted on this PC and restore them in a new call.",
+                                    self.live_remember))
         self.live_headphones = ToggleSwitch()
         layout.addWidget(SettingRow("Interrupt with headphones", "Enable when using headphones so Poppy can hear you while speaking.",
                                     self.live_headphones))
@@ -291,6 +295,7 @@ class DictationSettings(QWidget):
         self.voice_editing.setChecked(config.get("voice_editing", True))
         self.actions_shortcut.setChecked(config.get("actions_shortcut", False))
         self.live_assistant.setChecked(config.get("live_assistant", True))
+        self.live_remember.setChecked(config.get("live_remember", False))
         self.live_headphones.setChecked(config.get("live_headphones", False))
         idle = self.live_idle.findData(config.get("live_idle_minutes", 3))
         self.live_idle.setCurrentIndex(idle if idle >= 0 else 1)
@@ -334,6 +339,7 @@ class DictationSettings(QWidget):
             "voice_editing": self.voice_editing.isChecked(),
             "actions_shortcut": self.actions_shortcut.isChecked(),
             "live_assistant": self.live_assistant.isChecked(),
+            "live_remember": self.live_remember.isChecked(),
             "live_headphones": self.live_headphones.isChecked(),
             "live_idle_minutes": self.live_idle.currentData(),
             "tavily_key_protected": web_key_protected,

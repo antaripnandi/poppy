@@ -34,15 +34,24 @@ TOOLS = {
         ("url", 1200), ("query?", 240)), True),
     "open_app": Tool("Launch or switch to a named Windows app. Pass the app name spoken by the user.", (("app", 90),)),
     "switch_window": Tool("Activate a unique existing window the user named.", (("title", 160),)),
+    "close_window": Tool("Close a unique named app or window normally, allowing its own save prompts.", (("name", 160),)),
     "open_page": Tool("Open a public address stated by the user or a search result they asked to open.", (("url", 1200),)),
     "list_browser_tabs": Tool("Read open tab titles exposed by the current foreground browser. Ask first if ambiguous."),
     "switch_browser_tab": Tool("Select a unique existing tab in the foreground browser by its title.", (("title", 160),)),
     "scroll_window": Tool("Scroll the window the user is pointing at up or down.", (("direction", 4),)),
+    "move_pointer": Tool("Move the mouse cursor without clicking. Direction is left, right, up, down, or center.",
+                         (("direction", 6),)),
     "find_file": Tool("Find a file in Downloads or Documents. Supply the spoken name or extension.", (
         ("name", 120), ("folder", 12)), True),
     "open_file": Tool("Open a file returned by find_file, using its opaque result id.", (("file_id", 32),)),
+    "prepare_recycle": Tool("Find one exactly named file in Desktop, Downloads, Documents, Pictures, Music, or Videos "
+                            "for recycling. Ask for the file name and folder if unknown. Does not delete yet.",
+                            (("name", 255), ("folder", 12))),
+    "confirm_recycle": Tool("Recycle the pending file after the user separately says confirm recycle."),
     "insert_text": Tool("Write text into the verified ordinary editor. Use a real newline for new lines.", (("text", 4000),)),
-    "revise_text": Tool("Replace the exact stated text within the last verified insertion or current selection.", (
+    "revise_text": Tool("Edit or delete text in the focused editor. Use the exact text, @selection for highlighted text, "
+                        "@sentence for the sentence at the caret, or @last for the last verified insertion. "
+                        "Pass an empty text string to delete.", (
         ("expected", 1000), ("text", 4000))),
     "undo_edit": Tool("Reverse the last verified Poppy edit if the document has remained unchanged."),
     "poppy_tab": Tool("Show a tab inside Poppy.", (("tab", 32),)),
@@ -104,7 +113,7 @@ def public_url(value):
 
 _OPEN = ("open", "launch", "start", "switch", "kholo", "khol", "chalao", "खोलो", "খোলো", "খোল")
 _WRITE = ("write", "type", "insert", "put", "add", "paste", "likho", "likhe", "lekho", "लिखो", "লেখো", "লিখো")
-_REVISE = ("change", "replace", "revise", "edit", "shorten", "rewrite", "fix", "make", "remove",
+_REVISE = ("change", "replace", "revise", "edit", "shorten", "rewrite", "fix", "make", "remove", "delete", "erase",
            "badlo", "koro", "karo", "बदलो", "করো")
 
 
@@ -133,6 +142,10 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return (said(_OPEN) or app == "dia" and said(("opendi", "opendia"))) and said((app, *aliases.get(app, ())))
     if name == "switch_window":
         return said(_OPEN) and mentioned(args["title"], speech)
+    if name == "close_window":
+        label = words(args["name"])
+        return said(("close", "exit", "quit", "band karo", "bondho koro", "बंद करो", "বন্ধ করো")) and said(
+            (label, "note pad") if label == "notepad" else (label, "terminal") if label == "windows terminal" else (label,))
     if name == "list_browser_tabs":
         return said(("tab", "tabs", "टैब", "ট্যাব"))
     if name == "switch_browser_tab":
@@ -141,6 +154,11 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
     if name == "scroll_window":
         direction = args["direction"]
         return direction in {"up", "down"} and said(("scroll",)) and mentioned(direction, speech)
+    if name == "move_pointer":
+        direction = args["direction"]
+        return (direction in {"left", "right", "up", "down", "center"}
+                and said(("move", "nudge", "put")) and said(("mouse", "pointer", "cursor"))
+                and said(("center", "centre", "middle") if direction == "center" else (direction,)))
     if name == "open_page":
         url = public_url(args["url"])
         explicit = browser_address("open " + url) if url else None
@@ -152,9 +170,17 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
                     and said(("find", "file", "downloads", "documents", "open it")))
     if name == "find_file":
         return said(("find", "file", "downloads", "documents")) and mentioned(args["name"].lstrip("."), speech)
+    if name == "prepare_recycle":
+        return (said(("delete", "recycle", "trash", "move to recycle bin", "remove"))
+                and mentioned(args["folder"], speech) and mentioned(args["name"], speech.replace(" dot ", ".")))
+    if name == "confirm_recycle":
+        return words(speech) in {"confirm recycle", "yes recycle it"}
     if name == "insert_text":
         return said(_WRITE)
     if name == "revise_text":
+        if said(("recycle", "downloads", "file", "folder")) and not said(
+                ("sentence", "word", "paragraph", "line", "text", "selection")):
+            return False
         return said(_REVISE)
     if name == "undo_edit":
         return said(("undo", "revert", "take that back"))
