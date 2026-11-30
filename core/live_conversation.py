@@ -65,13 +65,15 @@ class LiveConversation(QObject):
     usage = Signal(float, float)
     finished = Signal(str)
 
-    def __init__(self, key, declarations, *, headphones=False, google_search=False, roman=False, idle_minutes=3):
+    def __init__(self, key, declarations, *, headphones=False, google_search=False, roman=False, idle_minutes=3,
+                 output_device=None):
         super().__init__()
         self._key = key
         self._declarations = declarations
         self._headphones = headphones
         self._google_search = google_search
         self._roman = roman
+        self._output_device = output_device
         self._inactivity_limit = 60 * idle_minutes
         self._socket = None
         self._mic = None
@@ -97,12 +99,6 @@ class LiveConversation(QObject):
 
     @Slot()
     def start(self):
-        from PySide6.QtMultimedia import QMediaDevices
-
-        devices = QMediaDevices(self)
-        devices.audioInputsChanged.connect(self._device_changed)
-        devices.audioOutputsChanged.connect(self._device_changed)
-        self._devices = devices
         self._started = self._last_activity = time.monotonic()
         self._connect()
         self._sample_timer.start()
@@ -256,14 +252,14 @@ class LiveConversation(QObject):
         self.status.emit("Muted" if muted else "Speaking" if self._playing else "Listening")
 
     def _start_speaker(self):
-        from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+        from PySide6.QtMultimedia import QAudioFormat, QAudioSink
 
-        device = QMediaDevices.defaultAudioOutput()
+        device = self._output_device
         fmt = QAudioFormat()
         fmt.setSampleRate(24000)
         fmt.setChannelCount(1)
         fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-        if device.isNull() or not device.isFormatSupported(fmt):
+        if device is None or device.isNull() or not device.isFormatSupported(fmt):
             self._finish("The Windows audio output does not support 24 kHz voice playback.")
             return False
         self._speaker = QAudioSink(device, fmt, self)
@@ -311,6 +307,7 @@ class LiveConversation(QObject):
             if self._ready:
                 self.status.emit("Muted" if self._muted else "Listening")
 
+    @Slot()
     def _sample(self):
         now = time.monotonic()
         if now - self._started >= 20 * 60 or now - self._last_activity >= self._inactivity_limit:
@@ -350,7 +347,7 @@ class LiveConversation(QObject):
             self._sent_pcm += len(pcm)
 
     @Slot()
-    def _device_changed(self):
+    def device_changed(self):
         if self._ready:
             self._finish("Windows changed the audio device. Start a new conversation.")
 

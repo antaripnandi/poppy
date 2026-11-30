@@ -3,7 +3,9 @@ from threading import Event
 import time
 from types import SimpleNamespace
 
+from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QWidget
+from shiboken6 import isValid
 
 from poppy.core import live_conversation as live
 from poppy.core import live_desktop as desktop
@@ -37,6 +39,40 @@ def test_interruption_discards_queued_and_same_message_audio(audit_app, monkeypa
     assert interrupts == [True]
     assert not worker._playback
     assert audio == []
+
+
+def test_rapid_reopen_keeps_workers_alive_until_their_own_thread_deletes_them(audit_app, monkeypatch):
+    monkeypatch.setattr(live.LiveConversation, "_connect", lambda self: None)
+    parent = QWidget()
+    controller = LiveAssistant(parent, lambda _: None)
+    config = {}
+    loop = QEventLoop()
+    workers = []
+
+    controller.start("example", config, "")
+    workers.append(controller._worker)
+    controller.hang_up()
+    controller.start("example", config, "")
+    assert controller._worker is workers[0]
+
+    def wait_for_reopen():
+        if controller._worker is workers[0]:
+            return
+        workers.append(controller._worker)
+        controller._thread.finished.connect(loop.quit)
+        controller.hang_up()
+        monitor.stop()
+
+    monitor = QTimer(interval=5)
+    monitor.timeout.connect(wait_for_reopen)
+    monitor.start()
+    QTimer.singleShot(2000, loop, loop.quit)
+    loop.exec()
+    monitor.stop()
+    controller.close()
+    assert len(workers) == 2
+    assert all(worker is not None and not isValid(worker) for worker in workers)
+    parent.close()
 
 
 def test_tavily_cache_and_extraction_are_bounded(monkeypatch):

@@ -162,6 +162,7 @@ def main():
 
     # Create & display dynamic notch window
     notch = DynamicNotchWindow(config=config)
+    app.aboutToQuit.connect(notch.action_controller.close)
     notch.show()
     if app.platformName() == "windows":
         notch.start_system_level_controls()

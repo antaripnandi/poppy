@@ -96,6 +96,8 @@ class LiveAssistant(QObject):
         self._notch = notch
         self._open_tab = open_tab
         self._thread = None
+        self._devices = None
+        self._start_pending = None
         self._bubble = None
         self._picker = None
         self._active = False
@@ -113,6 +115,8 @@ class LiveAssistant(QObject):
 
     def start(self, key, config, tavily):
         if self._thread is not None:
+            if not self._active:
+                self._start_pending = key, config, tavily
             return
         self._active = True
         self._muted = False
@@ -144,13 +148,20 @@ class LiveAssistant(QObject):
         self._status("Connecting")
         bubble.present()
 
+        from PySide6.QtMultimedia import QMediaDevices
+
+        if self._devices is None:
+            self._devices = QMediaDevices(self)
         self._thread = thread = QThread(self)
         worker = self._worker = LiveConversation(
             key, declarations(tavily), headphones=headphones, google_search=not tavily,
             roman=config.get("output_script") == "roman",
-            idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3)
+            idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3,
+            output_device=self._devices.defaultAudioOutput())
         worker.moveToThread(thread)
-        thread.started.connect(worker.start)
+        self._devices.audioInputsChanged.connect(worker.device_changed)
+        self._devices.audioOutputsChanged.connect(worker.device_changed)
+        thread.started.connect(worker.start, Qt.ConnectionType.QueuedConnection)
         self.stop_worker.connect(worker.stop)
         self.mute_worker.connect(worker.mute)
         self.send_response.connect(worker.respond)
@@ -169,8 +180,10 @@ class LiveAssistant(QObject):
         worker.sources.connect(self._show_sources)
         worker.usage.connect(self._audio_usage)
         worker.finished.connect(self._worker_finished)
-        worker.finished.connect(worker.deleteLater)
         worker.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
+        # The worker owns native audio and timers. Its thread must delete it before
+        # the GUI can drop the last Python reference.
+        thread.finished.connect(worker.deleteLater, Qt.ConnectionType.DirectConnection)
         thread.finished.connect(self._thread_finished)
         thread.start()
 
@@ -576,6 +589,7 @@ class LiveAssistant(QObject):
 
     @Slot()
     def hang_up(self):
+        self._start_pending = None
         if not self._active:
             if self._bubble:
                 self._bubble.hide()
@@ -603,13 +617,18 @@ class LiveAssistant(QObject):
 
     @Slot()
     def _thread_finished(self):
-        thread, self._thread = self._thread, None
+        thread = self._thread
+        thread.wait()
+        self._thread = None
         self._worker = None
         thread.deleteLater()
         if self._bubble:
             self._bubble.mute.setEnabled(True)
+        if self._start_pending is not None:
+            args, self._start_pending = self._start_pending, None
+            self.start(*args)
 
     def close(self):
         self.hang_up()
         if self._thread is not None:
-            self._thread.wait(3500)
+            self._thread.wait()
