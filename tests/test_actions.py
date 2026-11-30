@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import time
 import wave
 from io import BytesIO
 
@@ -135,10 +136,13 @@ def test_voice_recovery_uses_full_audio_and_discard_rejects_stale_result(command
     live = controller._live
     held[0] = False
     controller._sample()
+    assert controller.recording
+    controller._released_at = time.monotonic() - 0.2
+    controller._sample()
     assert not controller.recording
     live.finalized.emit("Open Music", "Open Music and")
     live.failed.emit(0)
-    assert requests == [head + tail]
+    assert requests == [head + head + tail]
 
     api = controller._api
     controller.reset()
@@ -150,9 +154,10 @@ def test_voice_recovery_uses_full_audio_and_discard_rejects_stale_result(command
     held[0] = True
     controller.handle_shortcut(native.ACTION_HOTKEY)
     held[0] = False
+    controller._released_at = time.monotonic() - 0.2
     controller._sample()
     controller._live.finalized.emit("মিউজিক খোলো", "")
-    assert requests == [head + tail]
+    assert requests == [head + head + tail]
     assert opened == []
     controller.confirm()
     controller.confirm()

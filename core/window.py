@@ -1141,7 +1141,7 @@ class DynamicNotchWindow(QWidget):
                     return True, 0
             if hasattr(self, "action_controller") and ((msg.message == 0x02B1 and msg.wParam == 7)  # WTS_SESSION_LOCK
                                                         or (msg.message == 0x0218 and msg.wParam == 4)):  # PBT_APMSUSPEND
-                self.action_controller.reset()
+                self.action_controller.suspend()
             if msg.message == WM_INPUT:
                 if self._outside_click_registered and is_mouse_press(msg.lParam):
                     position = QCursor.pos()

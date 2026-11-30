@@ -16,10 +16,12 @@ from poppy.core.dictation_live import GeminiLiveDictation
 from poppy.core.pomodoro import PomoState
 from poppy.ui.components import IconButton
 from poppy.ui.icons import Icons
+from poppy.ui.screen_assistant import ScreenAssistant
 from poppy.ui.theme import set_widget_style
 
 
 _RECORD_SECONDS = 12
+_RELEASE_SECONDS = 0.15
 _STOP_MS = 6000
 _LIVE_STOP_MS = 1500
 _PROVIDERS = {"gemini": "Gemini", "groq": "Groq"}
@@ -56,6 +58,9 @@ class ActionPanel(QDialog):
         self.mic = QPushButton("Speak")
         self.mic.clicked.connect(controller.toggle_voice)
         row.addWidget(self.mic)
+        self.assistant = QPushButton("Assistant")
+        self.assistant.clicked.connect(lambda: controller.open_assistant())
+        row.addWidget(self.assistant)
         layout.addLayout(row)
 
         self.status = QLabel()
@@ -74,7 +79,7 @@ class ActionPanel(QDialog):
         self.cancel.clicked.connect(controller.reset)
         self.confirm = QPushButton()
         self.confirm.clicked.connect(controller.confirm)
-        for button in (self.mic, self.cancel, self.confirm):
+        for button in (self.mic, self.assistant, self.cancel, self.confirm):
             button.setAutoDefault(False)
         buttons.addWidget(self.cancel)
         buttons.addWidget(self.confirm)
@@ -101,6 +106,7 @@ class ActionController(QObject):
         self._notch = notch
         self._open_tab = open_tab
         self._panel = None
+        self._assistant = None
         self._config = None
         self._keys = {}
         self._provider = ""
@@ -125,7 +131,7 @@ class ActionController(QObject):
     def configure(self, config):
         if config == self._config:
             return
-        self.reset()
+        self.suspend()
         self._config = dict(config)
         self._keys = read_keys(config) if config.get("protected_keys") and QApplication.platformName() == "windows" else {}
         self._provider = next((name for name in _PROVIDERS if self._keys.get(name)), "")
@@ -153,7 +159,8 @@ class ActionController(QObject):
             return "Type a command. Windows session notifications are unavailable."
         provider = _PROVIDERS[self._provider]
         if self._shortcut:
-            return f"Hold Ctrl+Alt+A to speak · Audio goes to {provider}."
+            return (f"Hold Ctrl+Alt+A to speak · Audio goes to {provider}."
+                    if self._provider != "gemini" else "Hold Ctrl+Alt+A · Voice and questions use Gemini.")
         if self._config.get("actions_shortcut"):
             return f"Ctrl+Alt+A unavailable · Speak sends audio to {provider}."
         return f"Speak sends audio to {provider}."
@@ -169,6 +176,25 @@ class ActionController(QObject):
     def open(self):
         self._show(activate=True)
 
+    def open_assistant(self, question="", *, spoken=False, select_screen=False):
+        if self._phase in {"listening", "live", "batch"}:
+            return
+        if self._panel is not None:
+            self._panel.reject()
+        if self._assistant is None:
+            self._assistant = ScreenAssistant(self._notch)
+        keys = self._keys.get("gemini", [])
+        self._assistant.open_for(keys[0] if keys else "", question, spoken=spoken)
+        if select_screen:
+            self._assistant.select_screen()
+        elif spoken and question:
+            self._assistant.ask()
+
+    def suspend(self):
+        self.reset()
+        if self._assistant is not None:
+            self._assistant.reject()
+
     def _render(self, status="", confirmation=""):
         if self._panel is None:
             return
@@ -177,6 +203,7 @@ class ActionController(QObject):
         panel.command.setEnabled(not busy)
         panel.mic.setEnabled(bool(self._provider and self._session_hwnd) and (not busy or self.recording))
         panel.mic.setText("Stop" if self.recording else "Speak")
+        panel.assistant.setEnabled(not busy)
         panel.status.setText(status or self._hint())
         panel.draft.setVisible(self._pending is not None and self._pending.kind == "note")
         panel.cancel.setVisible(busy or bool(confirmation))
@@ -204,13 +231,14 @@ class ActionController(QObject):
         if self._notch.dictation.recording:
             self._render("Finish voice typing before speaking a command.")
             return
-        self.reset()
+        self.suspend()
         try:
             self._mic = native.Microphone()
         except OSError:
             self._render("Microphone unavailable. Check Windows input settings or type a command.")
             return
         self._hold = hold
+        self._released_at = None
         self._started = time.monotonic()
         self._phase = "listening"
         provider = _PROVIDERS[self._provider]
@@ -234,11 +262,17 @@ class ActionController(QObject):
             self.reset()
             self._render("Microphone disconnected. Try again or type a command.")
             return
-        if time.monotonic() - self._started >= _RECORD_SECONDS:
+        now = time.monotonic()
+        if now - self._started >= _RECORD_SECONDS:
             self.reset()
             self._render("That command was too long. Try again with one short request.")
-        elif self._hold and not native.hold_shortcut_down(ord("A")):
-            self._stop_voice()
+        elif self._hold:
+            if native.hold_shortcut_down(ord("A")):
+                self._released_at = None
+            elif self._released_at is None:
+                self._released_at = now
+            elif now - self._released_at >= _RELEASE_SECONDS:
+                self._stop_voice()
 
     def _feed(self, pcm):
         if pcm:
@@ -352,8 +386,22 @@ class ActionController(QObject):
         self.reset()
         action = parse_action(text, self._notch._active_tab_names)
         if action is None:
+            command = text.strip()
+            phrase = command.casefold().rstrip(".!?")
+            if phrase in {"look here", "look at my screen", "open assistant"}:
+                self.open_assistant(spoken=spoken, select_screen=phrase != "open assistant")
+                return
+            if phrase.startswith(("click ", "scroll ", "look for ")):
+                self.open_assistant(command, spoken=spoken, select_screen=True)
+                return
+            if phrase.startswith("ask "):
+                self.open_assistant(command[4:], spoken=spoken)
+                return
+            if spoken and command and self._keys.get("gemini"):
+                self.open_assistant(command, spoken=True)
+                return
             self._panel.command.setText(text)
-            self._render("Try “Open Music,” “Pause the timer,” or “Note this, …”")
+            self._render("Try “Open Music,” “Pause the timer,” or start a question with “Ask.”")
             return
         if action.kind == "show_time":
             self._render(self._timer_status())
@@ -435,7 +483,7 @@ class ActionController(QObject):
             self._render(self._timer_status())
 
     def close(self):
-        self.reset()
+        self.suspend()
         if self._panel is not None:
             self._panel.reject()
         if self._shortcut:
