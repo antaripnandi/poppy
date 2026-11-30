@@ -1,12 +1,13 @@
 import base64
 
-from PySide6.QtCore import QPoint, QRect
+from PySide6.QtCore import QPoint, QRect, QSize
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QWidget
 import pytest
 
 from poppy.core.screen_assistant import parse_answer, question_payload
 from poppy.ui import screen_assistant
+from poppy.ui.cursor_bubble import bubble_position
 
 
 def _frame():
@@ -137,3 +138,36 @@ def test_pointing_is_visible_without_moving_the_mouse(preview):
     assistant._finish_pointing()
     assert assistant._marker is None
     assert assistant.isVisible()
+
+
+def test_cursor_bubble_switches_sides_inside_a_negative_coordinate_monitor():
+    bounds = QRect(-1600, -40, 1600, 900)
+    size = QSize(334, 96)
+    position, side = bubble_position(QPoint(-12, 850), size, bounds, 1)
+    assert side == -1 and position.x() < -12 and position.y() < 850
+    assert bounds.contains(QRect(position, size))
+    position, side = bubble_position(QPoint(-1590, 0), size, bounds, side)
+    assert side == 1 and position.x() > -1590
+    assert bounds.contains(QRect(position, size))
+
+
+def test_open_spotify_from_assistant_uses_local_confirmed_route(monkeypatch):
+    from poppy.ui import actions
+
+    parent = QWidget()
+    parent._active_tab_names = []
+    controller = actions.ActionController(parent, lambda _: pytest.fail("Spotify is an app"))
+    controller.configure({})
+    controller.open()
+    monkeypatch.setattr(actions.AppLauncherIndexer, "get_installed_apps", lambda: [])
+    monkeypatch.setattr(screen_assistant.AssistantRequest, "ask",
+                        lambda *_: pytest.fail("Opening an app must stay local"))
+    launched = []
+    monkeypatch.setattr(actions.os, "startfile", launched.append)
+    controller.open_assistant()
+    controller._assistant.question.setText("Open Spotify.")
+    controller._assistant.ask()
+    assert launched == []
+    assert controller._panel.confirm.isVisible()
+    controller.confirm()
+    assert launched == ["spotify:"]

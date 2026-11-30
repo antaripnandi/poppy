@@ -6,12 +6,13 @@ from pywintypes import error as win_error
 from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QGuiApplication, QImage, QPainter, QPen, QRegion
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QTextEdit, QVBoxLayout, QWidget,
 )
 
 from poppy.core.screen_assistant import AssistantRequest, screen_snapshot, send_pointer_action
 from poppy.ui.components import IconButton
+from poppy.ui.cursor_bubble import CursorBubble
 from poppy.ui.icons import Icons
 from poppy.ui.theme import set_widget_style
 
@@ -27,7 +28,7 @@ class ScreenPreview(QWidget):
         self.origin = self.end = None
         self.box = ()
         self.point = None
-        self.setMinimumHeight(200)
+        self.setFixedHeight(100)
         self.setAccessibleName("Screen preview. Drag to choose an area, then click to mark a point.")
 
     def show_image(self, image, *, selecting=False):
@@ -112,6 +113,7 @@ class RegionPicker(QDialog):
         self.setAccessibleName("Drag on screen to select an area. Escape cancels.")
         self.setCursor(Qt.CursorShape.CrossCursor)
         preview = ScreenPreview(self)
+        preview.setMaximumHeight(16777215)
         preview.show_image(image, selecting=True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -144,12 +146,9 @@ class ScreenMarker(QWidget):
             painter.drawEllipse(self.rect().adjusted(6, 6, -6, -6))
 
 
-class ScreenAssistant(QDialog):
-    def __init__(self, parent):
-        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
-                         Qt.WindowType.WindowStaysOnTopHint)
-        self.setWindowTitle("Poppy Assistant")
-        self.setAccessibleName("Poppy Assistant")
+class ScreenAssistant(CursorBubble):
+    def __init__(self, parent, open_command=None):
+        super().__init__(parent, "Poppy Assistant", 334)
         self._request = AssistantRequest(self)
         self._request.finished.connect(self._answered)
         self._pending = QTimer(self, interval=150, singleShot=True,
@@ -163,76 +162,64 @@ class ScreenAssistant(QDialog):
         self._picker = None
         self._marker = None
         self._key = ""
+        self._open_command = open_command
         self._busy = False
         self._next = None
         self._region = None
         self._bounds = None
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 14)
-        layout.setSpacing(9)
+        layout = self.content
         header = QHBoxLayout()
-        title = QLabel("Poppy Assistant")
-        set_widget_style(title, "font-size: 15px; font-weight: 600;")
-        header.addWidget(title)
-        header.addStretch()
+        self.add_avatar(header)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        header.addWidget(self.status, 1)
         close = IconButton(Icons.CLOSE, "Close Poppy Assistant", self, size=24, font_size=10, is_fluent=True)
         close.clicked.connect(self.reject)
         header.addWidget(close)
         layout.addLayout(header)
 
-        capture = QHBoxLayout()
-        self.displays = QComboBox()
-        self.displays.setAccessibleName("Display to capture")
-        set_widget_style(self.displays, """
-            QComboBox { background: #252a33; color: #e2e8f0; border: 1px solid #353b45;
-                        border-radius: 6px; padding: 5px 10px; }
-            QComboBox::drop-down { border: none; width: 22px; }
-            QComboBox QAbstractItemView { background: #252a33; color: #e2e8f0;
-                                         selection-background-color: #414958; }
-        """)
-        capture.addWidget(self.displays, 1)
-        self.capture = self._button("Select screen area", self.select_screen, capture)
-        self.clear = self._button("Clear screen", self._clear, capture)
-        layout.addLayout(capture)
-
         self.preview = ScreenPreview(self)
         self.preview.point_selected.connect(self._refresh)
-        layout.addWidget(self.preview, 1)
-        pointer = QHBoxLayout()
-        self.use_highlight = self._button("Mark highlight", self._mark_highlight, pointer)
-        self.point_live = self._button("Point on screen", lambda: self._approve("point"), pointer)
-        self.click = self._button("Click marked spot", lambda: self._approve("click"), pointer)
-        self.up = self._button("Scroll up", lambda: self._approve("up"), pointer)
-        self.down = self._button("Scroll down", lambda: self._approve("down"), pointer)
-        pointer.addStretch()
-        layout.addLayout(pointer)
-
+        layout.addWidget(self.preview)
+        self.input_row = QWidget()
         input_row = QHBoxLayout()
+        self.input_row.setLayout(input_row)
+        input_row.setContentsMargins(0, 0, 0, 0)
         self.question = QLineEdit()
         self.question.setMaxLength(2000)
         self.question.setAccessibleName("Question for Poppy")
         self.question.setPlaceholderText("Ask Poppy a question")
         self.question.returnPressed.connect(self.ask)
         input_row.addWidget(self.question, 1)
-        self.send = self._button("Ask Gemini", self.ask, input_row)
-        layout.addLayout(input_row)
+        self.send = self._button("Ask", self.ask, input_row)
+        layout.addWidget(self.input_row)
 
         self.answer = QTextEdit()
         self.answer.setAccessibleName("Poppy’s answer")
         self.answer.setReadOnly(True)
-        self.answer.setMaximumHeight(124)
-        self.answer.setMinimumHeight(78)
+        self.answer.setFrameStyle(0)
+        set_widget_style(self.answer, "QTextEdit { background: transparent; border: none; padding: 0; }")
         layout.addWidget(self.answer)
+
+        self.pointer_row = QWidget()
+        pointer = QHBoxLayout(self.pointer_row)
+        pointer.setContentsMargins(0, 0, 0, 0)
+        self.use_highlight = self._button("Mark", self._mark_highlight, pointer)
+        self.point_live = self._button("Point", lambda: self._approve("point"), pointer)
+        self.click = self._button("Click", lambda: self._approve("click"), pointer)
+        self.up = self._button("Scroll ↑", lambda: self._approve("up"), pointer)
+        self.down = self._button("Scroll ↓", lambda: self._approve("down"), pointer)
+        layout.addWidget(self.pointer_row)
+
         footer = QHBoxLayout()
-        self.status = QLabel()
-        self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.status.setWordWrap(True)
-        footer.addWidget(self.status, 1)
+        self.capture = self._button("Look", self.select_screen, footer)
+        self.clear = self._button("Clear area", self._clear, footer)
+        footer.addStretch()
         self.listen = self._button("Read aloud", self._read_aloud, footer)
         self.cancel_reply = self._button("Cancel", self._cancel_request, footer)
         layout.addLayout(footer)
-        layout.addStretch()
         self.rejected.connect(self._reset)
         self._refresh()
 
@@ -246,51 +233,50 @@ class ScreenAssistant(QDialog):
     def open_for(self, key, question="", *, spoken=False):
         self._key = key
         self._voice_session = spoken
-        self.displays.clear()
-        current = (QGuiApplication.screenAt(QCursor.pos()) if spoken else None) or self.parent().screen()
-        for index, screen in enumerate(QGuiApplication.screens()):
-            self.displays.addItem(f"Display {index + 1}", screen.name())
-            if screen is current:
-                self.displays.setCurrentIndex(index)
+        self.editing = not spoken
         if question:
             self.question.setText(question)
         self._refresh()
-        if not self.isVisible() and current:
-            bounds = current.availableGeometry()
-            self.resize(min(690, bounds.width() - 28), min(225, bounds.height() - 52))
-            self.move(bounds.center() - self.rect().center())
-        self.show()
-        self.raise_()
-        self.activateWindow()
-        self.question.setFocus()
+        self.present(activate=self.editing)
+        if self.editing:
+            self.question.setFocus()
 
     def _refresh(self, message=""):
         region_ready = self._region is not None
-        self.clear.setVisible(not self.preview.image.isNull())
-        self.capture.setEnabled(not self._busy and self.displays.count() > 0)
+        has_answer = bool(self.answer.toPlainText())
+        self.avatar_state("think" if self._busy else "idle")
+        self.setFixedWidth(186 if self._busy and self._voice_session and not region_ready else 334)
+        self.preview.setVisible(region_ready)
+        self.clear.setVisible(region_ready)
+        self.capture.setVisible(not self._busy)
         self.clear.setEnabled(not self._busy)
-        self.displays.setEnabled(not self._busy)
-        self.send.setEnabled(bool(self._key) and not self._busy and not self.preview.selecting)
-        self.send.setText("Send area to Gemini" if region_ready else "Ask Gemini")
+        self.input_row.setVisible(not self._busy and (not self._voice_session or region_ready))
+        self.send.setEnabled(not self._busy and (bool(self._key) or not region_ready))
+        self.send.setText("Send area" if region_ready else "Ask")
         self.question.setEnabled(not self._busy)
-        self.cancel_reply.setVisible(self._busy)
-        self.answer.setVisible(bool(self.answer.toPlainText()))
-        self.listen.setVisible(self.answer.isVisibleTo(self) and not self._busy)
+        self.cancel_reply.setVisible(self._busy and not self._voice_session)
+        self.answer.setVisible(has_answer)
+        if has_answer:
+            doc = self.answer.document()
+            doc.setTextWidth(self.width() - 30)
+            self.answer.setFixedHeight(min(140, round(doc.size().height()) + 4))
+        self.listen.setVisible(has_answer and not self._busy)
+        self.pointer_row.setVisible(region_ready and self._bounds is not None and not self._busy)
         self.use_highlight.setVisible(region_ready and bool(self.preview.box))
         for button in (self.point_live, self.click, self.up, self.down):
             button.setVisible(region_ready and self._bounds is not None)
             button.setEnabled(self.preview.point is not None and not self._busy)
         self.use_highlight.setEnabled(not self._busy)
         self.status.setText(message or (
-            "Drag around the area you want to share or control." if self.preview.selecting else
-            "Click the preview to mark a spot. Sending shares only this area." if region_ready else
-            "Ask a question or choose a screen area." if self._key else
-            "Add a Gemini key in Voice typing to ask questions. Pointer controls work locally."
+            "Send this area to Gemini, or mark a point." if region_ready else
+            "Poppy" if self._key else "Add a Gemini key in Voice typing to ask questions."
         ))
+        self.fit()
 
     def select_screen(self):
         self._reset(keep_question=True)
-        self._display = self.displays.currentData()
+        screen = QGuiApplication.screenAt(QCursor.pos()) or self.parent().screen()
+        self._display = screen.name()
         self._next = "capture"
         self.hide()
         self._pending.start()
@@ -324,9 +310,7 @@ class ScreenAssistant(QDialog):
 
     def _reshow(self, message=""):
         self._refresh(message)
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        self.present(activate=self.editing)
 
     def _show_picker(self, screen, image, bounds):
         self._captured_at = time.monotonic()
@@ -345,7 +329,6 @@ class ScreenAssistant(QDialog):
         self._region = region
         self._bounds = bounds
         self.preview.show_image(image.copy(region))
-        self.resize(self.width(), min(575, self.screen().availableGeometry().height() - 52))
         self._reshow()
 
     def _selection_cancelled(self, picker):
@@ -395,8 +378,14 @@ class ScreenAssistant(QDialog):
 
     def ask(self):
         question = self.question.text().strip()
-        if self._busy or not self._key or not question or self.preview.selecting:
+        if self._busy or not question or self.preview.selecting:
             return
+        if self._region is None and self._open_command and self._open_command(question):
+            return
+        if not self._key:
+            self._refresh("Add a Gemini key in Voice typing to ask questions.")
+            return
+        self.editing = False
         self._stop_speech()
         self._speak_reply = self._voice_session
         self._busy = True
@@ -404,7 +393,7 @@ class ScreenAssistant(QDialog):
         self.preview.box = ()
         self.preview.point = None
         self.preview.update()
-        self._refresh("Waiting for Gemini…")
+        self._refresh("Thinking…")
         try:
             self._request.ask(self._key, question, self.preview.image if self._region is not None else None)
         except ValueError as error:
@@ -425,14 +414,20 @@ class ScreenAssistant(QDialog):
 
         if self._speech is None:
             self._speech = QTextToSpeech("sapi", self)
-            self._speech.stateChanged.connect(lambda state: self.listen.setText(
-                "Stop reading" if state == QTextToSpeech.State.Speaking else "Read aloud"))
+            self._speech.stateChanged.connect(self._speech_changed)
         if self._speech.state() == QTextToSpeech.State.Error:
             self._refresh("Windows speech playback is unavailable.")
         elif self._speech.state() == QTextToSpeech.State.Speaking:
             self._stop_speech()
         else:
             self._speech.say(self.answer.toPlainText())
+
+    def _speech_changed(self, state):
+        from PySide6.QtTextToSpeech import QTextToSpeech
+
+        reading = state == QTextToSpeech.State.Speaking
+        self.listen.setText("Stop reading" if reading else "Read aloud")
+        self.avatar_state("talk" if reading else "idle")
 
     def _stop_speech(self):
         if self._speech is not None:

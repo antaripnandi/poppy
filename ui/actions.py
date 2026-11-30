@@ -1,23 +1,23 @@
 """A separate command panel and short, user-started voice turns."""
 
 import time
+import os
 
 from PySide6.QtCore import QObject, Qt, QTimer
-from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QTextEdit, QVBoxLayout,
+    QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextEdit, QWidget,
 )
 
 from poppy.core import dictation_windows as native
-from poppy.core.actions import MAX_NOTE_LENGTH, parse_action
+from poppy.core.actions import Action, MAX_NOTE_LENGTH, parse_action
 from poppy.core.dictation_api import DictationApi, SPEECH_LANGUAGES, read_keys
 from poppy.core.dictation_live import GeminiLiveDictation
 from poppy.core.pomodoro import PomoState
+from poppy.core.system_features import AppLauncherIndexer
 from poppy.ui.components import IconButton
+from poppy.ui.cursor_bubble import CursorBubble
 from poppy.ui.icons import Icons
 from poppy.ui.screen_assistant import ScreenAssistant
-from poppy.ui.theme import set_widget_style
 
 
 _RECORD_SECONDS = 12
@@ -27,28 +27,27 @@ _LIVE_STOP_MS = 1500
 _PROVIDERS = {"gemini": "Gemini", "groq": "Groq"}
 
 
-class ActionPanel(QDialog):
+class ActionPanel(CursorBubble):
     def __init__(self, controller, parent):
-        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
-                         Qt.WindowType.WindowStaysOnTopHint)
-        self.setWindowTitle("Poppy Actions")
-        self.setFixedWidth(350)
-        self.setAccessibleName("Poppy Actions")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 14)
-        layout.setSpacing(9)
+        super().__init__(parent, "Poppy Actions", 320)
+        self.voice_only = False
+        layout = self.content
 
         header = QHBoxLayout()
-        title = QLabel("Poppy Actions")
-        set_widget_style(title, "font-size: 15px; font-weight: 600;")
-        header.addWidget(title)
-        header.addStretch()
+        self.add_avatar(header)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        header.addWidget(self.status, 1)
         close = IconButton(Icons.CLOSE, "Close Poppy Actions", self, size=24, font_size=10, is_fluent=True)
         close.clicked.connect(self.reject)
         header.addWidget(close)
         layout.addLayout(header)
 
         row = QHBoxLayout()
+        self.command_row = QWidget()
+        self.command_row.setLayout(row)
+        row.setContentsMargins(0, 0, 0, 0)
         self.command = QLineEdit()
         self.command.setAccessibleName("Command")
         self.command.setPlaceholderText("Open Music")
@@ -61,12 +60,7 @@ class ActionPanel(QDialog):
         self.assistant = QPushButton("Assistant")
         self.assistant.clicked.connect(lambda: controller.open_assistant())
         row.addWidget(self.assistant)
-        layout.addLayout(row)
-
-        self.status = QLabel()
-        self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        layout.addWidget(self.command_row)
         self.draft = QTextEdit()
         self.draft.setAcceptRichText(False)
         self.draft.setAccessibleName("Note draft")
@@ -84,21 +78,6 @@ class ActionPanel(QDialog):
         buttons.addWidget(self.cancel)
         buttons.addWidget(self.confirm)
         layout.addLayout(buttons)
-
-    def show_below(self, anchor, *, activate):
-        if not self.isVisible():
-            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not activate)
-            display = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
-            if display:
-                bounds = display.availableGeometry()
-                x = max(bounds.left(), min(anchor.x() - self.width() // 2, bounds.right() + 1 - self.width()))
-                self.move(x, bounds.top() + 38)
-            self.show()
-        if activate:
-            self.raise_()
-            self.activateWindow()
-            self.command.setFocus()
-
 
 class ActionController(QObject):
     def __init__(self, notch, open_tab):
@@ -170,8 +149,12 @@ class ActionController(QObject):
             self._panel = ActionPanel(self, self._notch)
             self._panel.finished.connect(self.reset)
             self._render()
-        anchor = self._notch.geometry().center() if activate else QCursor.pos()
-        self._panel.show_below(anchor, activate=activate)
+        self._panel.voice_only = not activate
+        self._panel.editing = activate
+        self._render()
+        self._panel.present(activate=activate)
+        if activate:
+            self._panel.command.setFocus()
 
     def open(self):
         self._show(activate=True)
@@ -182,7 +165,7 @@ class ActionController(QObject):
         if self._panel is not None:
             self._panel.reject()
         if self._assistant is None:
-            self._assistant = ScreenAssistant(self._notch)
+            self._assistant = ScreenAssistant(self._notch, self._open_from_assistant)
         keys = self._keys.get("gemini", [])
         self._assistant.open_for(keys[0] if keys else "", question, spoken=spoken)
         if select_screen:
@@ -195,21 +178,32 @@ class ActionController(QObject):
         if self._assistant is not None:
             self._assistant.reject()
 
+    def _open_from_assistant(self, text):
+        if not text.casefold().startswith("open "):
+            return False
+        self._assistant.reject()
+        self._show(activate=False)
+        self.submit(text, spoken=True)
+        return True
+
     def _render(self, status="", confirmation=""):
         if self._panel is None:
             return
         panel = self._panel
+        panel.command_row.setVisible(not panel.voice_only)
         busy = self._phase in {"listening", "live", "batch"}
+        panel.avatar_state("listen" if self.recording else "think" if busy else "idle")
         panel.command.setEnabled(not busy)
         panel.mic.setEnabled(bool(self._provider and self._session_hwnd) and (not busy or self.recording))
         panel.mic.setText("Stop" if self.recording else "Speak")
         panel.assistant.setEnabled(not busy)
         panel.status.setText(status or self._hint())
         panel.draft.setVisible(self._pending is not None and self._pending.kind == "note")
-        panel.cancel.setVisible(busy or bool(confirmation))
+        panel.cancel.setVisible(not panel.voice_only and (busy or bool(confirmation)))
         panel.confirm.setVisible(bool(confirmation))
         panel.confirm.setText(confirmation)
-        panel.adjustSize()
+        panel.setFixedWidth(186 if panel.voice_only and not confirmation and len(panel.status.text()) <= 24 else 320)
+        panel.fit()
 
     def handle_shortcut(self, shortcut):
         if shortcut != native.ACTION_HOTKEY or not self._shortcut:
@@ -242,16 +236,22 @@ class ActionController(QObject):
         self._started = time.monotonic()
         self._phase = "listening"
         provider = _PROVIDERS[self._provider]
-        self._render(f"Listening · {provider}\n" + ("Release the shortcut to finish." if hold else "Click Stop to finish."))
+        self._render("Listening…" if hold else f"Listening · {provider}")
         self._poll.start()
         if self._provider == "gemini" and self._config.get("streaming", True):
             turn = self._turn
             live = self._live = GeminiLiveDictation(self)
             live.failed.connect(lambda _: self._live_failed(turn, live))
             live.finalized.connect(lambda text, review: self._live_finished(turn, live, text, review))
+            live.preview.connect(lambda text: self._caption(turn, text))
             mode = self._config.get("speech_languages", "auto")
             languages = SPEECH_LANGUAGES.get(mode, SPEECH_LANGUAGES["auto"])[1] if isinstance(mode, str) else ()
             live.start(self._keys["gemini"][0], [], language_codes=languages)
+
+    def _caption(self, turn, text):
+        if turn == self._turn and self.recording and self._panel.voice_only and text.strip():
+            words = text.split()
+            self._render(("… " if len(words) > 12 else "") + " ".join(words[-12:])[-160:])
 
     def _sample(self):
         if not self.recording:
@@ -391,6 +391,9 @@ class ActionController(QObject):
             if phrase in {"look here", "look at my screen", "open assistant"}:
                 self.open_assistant(spoken=spoken, select_screen=phrase != "open assistant")
                 return
+            if phrase.startswith("open "):
+                self._offer_app(phrase[5:].strip())
+                return
             if phrase.startswith(("click ", "scroll ", "look for ")):
                 self.open_assistant(command, spoken=spoken, select_screen=True)
                 return
@@ -427,6 +430,19 @@ class ActionController(QObject):
                 self._pending = None
                 self._render(self._timer_status())
 
+    def _offer_app(self, name):
+        entry = next((app for app in AppLauncherIndexer.get_installed_apps()
+                      if app["name"].casefold() == name and app["cmd"] != "lock"), None)
+        if entry is None and name == "spotify":
+            entry = {"name": "Spotify", "cmd": "spotify:"}
+        if entry is None:
+            self._render("No matching app in your Start menu.")
+            return
+        self._app_command = entry["cmd"]
+        self._pending = Action("app", entry["name"])
+        self._confirm_until = time.monotonic() + 15
+        self._render(f"Open {entry['name']}?", "Open")
+
     def _timer_status(self):
         timer = self._notch.pomodoro
         if timer.state == PomoState.STOPPED:
@@ -461,6 +477,14 @@ class ActionController(QObject):
             saved = note.save_note()
             self.reset()
             self._render("Note saved." if saved else "Could not save. Your note is still open.")
+        elif action.kind == "app":
+            self.reset()
+            try:
+                os.startfile(self._app_command)
+            except OSError:
+                self._render(f"Couldn’t open {action.value}.")
+            else:
+                self._render(f"Opening {action.value}…")
         elif action.kind == "tab":
             self.reset()
             if action.value in self._notch._active_tab_names:

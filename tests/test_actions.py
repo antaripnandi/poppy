@@ -90,6 +90,7 @@ def test_voice_recovery_uses_full_audio_and_discard_rejects_stale_result(command
     class Live(QObject):
         failed = Signal(int)
         finalized = Signal(str, str)
+        preview = Signal(str)
         ready = True
 
         def start(self, *args, **kwargs):
