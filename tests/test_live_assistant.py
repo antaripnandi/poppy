@@ -1,16 +1,19 @@
 import base64
+from contextlib import contextmanager
 import ctypes
+import struct
 from threading import Event
 import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtCore import QEventLoop, QPoint, QRect, QTimer
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QPushButton, QWidget
 from shiboken6 import isValid
 
 from poppy.core import live_conversation as live
+from poppy.core import live_accessibility as uia
 from poppy.core import live_desktop as desktop
 from poppy.core import live_tools as tools
 from poppy.core.app_mixer import AppVolume
@@ -106,15 +109,107 @@ def test_device_refresh_keeps_the_session_and_ignores_unchanged_defaults(audit_a
     assert len(opened) == 2 and statuses[-1] == "Listening" and worker._ready
 
 
-def test_live_bubble_shows_compact_status_without_buttons(audit_app):
+def test_live_bubble_only_shows_its_chip_for_status_or_captions(audit_app):
     parent = QWidget()
     controller = LiveAssistant(parent, lambda _: None)
     bubble = LiveBubble(controller, parent)
     bubble.show_status("Listening")
     assert bubble.status.text() == "Listening"
-    assert bubble.width() <= 145 and bubble.height() <= 40
+    assert bubble.size() == bubble._avatar.size()
+    assert bubble._chip.isHidden() and not bubble.mask().contains(QPoint(0, 0))
     assert bubble.caption.isHidden() and not bubble.findChildren(QPushButton)
+    bubble.show_status("Working")
+    assert not bubble._chip.isHidden() and bubble.height() > bubble._avatar.height()
+    bubble.show_status("Speaking")
+    bubble._toggle_caption(True)
+    bubble.show_caption("Poppy", "Today’s weather is clear.")
+    assert not bubble.caption.isHidden() and "clear" in bubble.caption.text()
+    bubble.clear_caption()
+    assert bubble._chip.isHidden() and bubble.size() == bubble._avatar.size()
     parent.close()
+
+
+def test_companion_parks_at_an_edge_for_keyboard_activity(audit_app, monkeypatch):
+    parent = QWidget()
+    bubble = LiveBubble(LiveAssistant(parent, lambda _: None), parent)
+    monkeypatch.setattr(live_assistant, "_get_idle_seconds", lambda: 0.02)
+    bounds = QRect(-1000, 0, 1000, 600)
+    point = QPoint(-730, 240)
+    assert bubble._perch(point, bounds, 5, True) is None
+    assert bubble._perch(point, bounds, 5.6, False).x() == bounds.left()
+    assert bubble._perch(point, bounds, 5.7, True) is None
+    parent.close()
+
+
+def test_voice_expression_follows_the_sink_and_clears_when_interrupted(audit_app):
+    assert live.pcm_expression(b"\0") == (0, 0)
+    voice = struct.pack("<480h", *([9600, -9600] * 240))
+    tone = struct.pack("<480h", *([9600] * 480))
+    assert live.pcm_expression(voice) == (1, 1)
+    assert live.pcm_expression(tone) == (1, 0)
+    worker = live.LiveConversation("example", [])
+    position = [0]
+    worker._output = SimpleNamespace(write=len)
+    worker._speaker = SimpleNamespace(bytesFree=lambda: 4800, processedUSecs=lambda: position[0], reset=lambda: None)
+    levels = []
+    worker.output_level.connect(lambda level, roughness: levels.append((level, roughness)))
+    worker._playback.extend(b"\0" * 960 + voice)
+    worker._drain_playback()
+    assert levels == []
+    position[0] = 21000
+    worker._drain_playback()
+    assert levels == [(1, 1)]
+    worker._flush_playback()
+    assert levels[-1] == (0, 0)
+
+
+def test_window_tools_limit_shared_text_and_require_explicit_clicks():
+    context = {"prior_urls": set(), "prior_file": None}
+    assert "act_in_app" not in {entry["name"] for entry in tools.declarations("")}
+    assert "act_in_app" in {entry["name"] for entry in tools.declarations("", app_control=True)}
+    assert tools.local_permission("where_now", {}, "What app am I using?", **context)
+    assert tools.local_permission("read_window", {"detail": "text"}, "Read the text in this window", **context)
+    assert not tools.local_permission("read_window", {"detail": "document"}, "Read the text in this window", **context)
+    assert tools.local_permission("read_window", {"detail": "document"}, "Read the whole document in this window", **context)
+    assert tools.local_permission("act_in_app", {"label": "Send"}, "Click the Send button", **context)
+    assert not tools.local_permission("act_in_app", {"label": "Send"}, "What does the Send button do?", **context)
+    assert not tools.local_permission("confirm_click", {}, "Yep", **context)
+
+
+def test_risky_windows_click_rechecks_the_control_and_only_invokes_once(monkeypatch):
+    window = 12, 345
+    item = {"role": "button", "label": "Send", "bounds": [5, 5, 60, 20], "enabled": True, "focused": False}
+    matches = [item]
+    invocations = []
+
+    def walk(target, cancel, collect):
+        assert target == window
+        complete = all(collect(ctypes.c_void_p(index + 1), node) for index, node in enumerate(matches))
+        return complete, ""
+
+    def method(element, slot, *types):
+        return (lambda obj: invocations.append(obj.value) or 0) if slot == 3 else lambda _: 0
+
+    @contextmanager
+    def invoke(element, *_):
+        yield element
+
+    monkeypatch.setattr(uia, "_walk_window", walk)
+    monkeypatch.setattr(uia, "foreground_window", lambda: window)
+    monkeypatch.setattr(uia, "_control_details", lambda _: (matches[0], False))
+    monkeypatch.setattr(uia.native, "_uia_method", method)
+    monkeypatch.setattr(uia.native, "_uia_object", invoke)
+    result, proof = uia.click_control(window, "Send", Event())
+    assert result == {"confirmation_required": True, "label": "Send"} and not invocations
+    matches[0] = {**item, "bounds": [10, 10, 60, 20]}
+    assert uia.click_control(window, "Send", Event(), approved=proof)[0] == {"error": "control_changed"}
+    assert not invocations
+    matches[0] = item
+    result, _ = uia.click_control(window, "Send", Event(), approved=proof)
+    assert result == {"requested": True, "label": "Send"} and invocations == [1]
+    matches.append(item)
+    assert uia.click_control(window, "Send", Event())[0] == {"error": "control_name_ambiguous"}
+    assert invocations == [1]
 
 
 def test_rapid_reopen_keeps_workers_alive_until_their_own_thread_deletes_them(audit_app, monkeypatch):
@@ -448,7 +543,7 @@ def test_recycle_confirmation_is_consumed_once(audit_app, monkeypatch):
     controller._caption("You", "Confirm recycle")
     monkeypatch.setattr(ui, "Thread", lambda target, **_: SimpleNamespace(start=target))
 
-    def run(*args):
+    def run(*args, **kwargs):
         executed.append(args[-1])
         return {"verified": True}, None
 
@@ -457,5 +552,29 @@ def test_recycle_confirmation_is_consumed_once(audit_app, monkeypatch):
     controller._dispatch(Call("2", "confirm_recycle", {}, Event(), time.monotonic() + 1))
     assert executed == ["exact fixture"]
     assert responses[-1]["response"]["error"] == "no_pending_file_to_recycle"
+    controller.hang_up()
+    parent.close()
+
+
+def test_click_confirmation_is_consumed_once(audit_app, monkeypatch):
+    parent, controller = _controller()
+    controller._app_control = True
+    controller._foreground = (10, 20)
+    proof = (controller._foreground, "Send", "button", (2, 4, 10, 20))
+    controller._pending_click = proof, time.monotonic() + 10
+    responses, clicked = [], []
+    controller.send_response.connect(responses.append)
+    controller._caption("You", "Confirm click")
+    monkeypatch.setattr(live_assistant, "Thread", lambda target, **_: SimpleNamespace(start=target))
+
+    def click(window, label, cancel, *, approved):
+        clicked.append((window, label, approved))
+        return {"requested": True, "label": label}, None
+
+    monkeypatch.setattr(uia, "click_control", click)
+    controller._calls([{"id": "confirm", "name": "confirm_click", "args": {}}])
+    controller._dispatch(Call("replay", "confirm_click", {}, Event(), time.monotonic() + 1))
+    assert clicked == [(controller._foreground, "Send", proof)]
+    assert responses[-1]["response"] == {"error": "no_pending_control"}
     controller.hang_up()
     parent.close()

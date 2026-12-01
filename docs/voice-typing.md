@@ -59,7 +59,7 @@ transcription provider and cleanup sends the transcript to the chosen editor. Fr
 provider account or project. Poppy respects rate-limit cooldowns and uses another configured provider.
 ## Live conversation
 
-In **Settings → Voice typing**, add a Gemini key and enable **Live conversation**. Enable **Actions shortcut** to press **Ctrl+Alt+A** once to start and again to hang up. You can also open **Actions** in the drawer and choose **Speak**. Say “hang up” to end the conversation by voice. Right-click the Live pill for mute, captions, sources, and screen sharing. **Mute** closes microphone capture until you turn it back on.
+In **Settings → Voice typing**, add a Gemini key and enable **Live conversation**. Enable **Actions shortcut** to press **Ctrl+Alt+A** once to start and again to hang up. You can also open **Actions** in the drawer and choose **Speak**. Say “hang up” to end the conversation by voice. Right-click the floating Poppy companion for mute, captions, sources, and screen sharing. **Mute** closes microphone capture until you turn it back on. The character follows the pointer and parks at an edge during keyboard activity.
 
 Gemini receives microphone audio and sends back spoken audio throughout the active session. Google documents a free tier for [Gemini 3.8 Live](https://aistudio.google.com/docs/pricing#gemini-3.8-live). Quotas vary by project and free-tier data can be used to improve Google’s services. Poppy ends idle conversations at the configured timeout and caps sessions at 20 minutes. Dictation and Edit Mode have their own shortcuts.
 
@@ -67,7 +67,11 @@ Try “What’s the weather in Siliguri?”, “Open Windows Terminal,” or “
 
 Try “Delete this sentence” with the cursor in a sentence, “Close Notepad,” or “Move the mouse left.” For a Discord draft, open a conversation and say “Write hi.” Name the exact file and one of your Windows personal folders to recycle it, such as “Delete notes.txt from Downloads.” Poppy asks you to say “Confirm recycle” before moving that file.
 
-Say “Look at my screen” to send Gemini one image of the active window. Say “Look at my entire display” to share the monitor that contains it. The pill shows when a view is shared. **Share screen area** lets you pick a smaller crop manually.
+Say “Look at my screen” to send Gemini one image of the active window. Say “Look at my entire display” to share the monitor that contains it. The caption chip shows when a view is shared. **Share screen area** lets you pick a smaller crop manually.
+
+Try “What app am I using?”, “List the buttons in this window”, or “Read the text in this window.” Ask for the whole document to include off-screen text when the app exposes it through Windows accessibility. Window titles, controls, and document text are shared when requested.
+
+Enable **Allow app control** in Voice typing, then start a new conversation. Say “Click the Settings button” to invoke a uniquely named control in the foreground app. For sensitive actions such as **Send** or **Delete**, Poppy names the control and asks you to say “Confirm click.” The original window and control must still match.
 
 Try “What windows are open?”, “What’s on my calendar today?”, “How much screen time today?”, or “What song is playing?”. For actions, try “Make a sticky note to bring my charger”, “Set Spotify volume to 30 percent”, “Lower brightness to 50 percent”, “Next track”, or “Reset my focus timer”. “Clean the copied link” removes tracking parameters on this PC and copies the cleaned URL. Per-app volume uses the Windows mixer for apps with an active audio session.
 

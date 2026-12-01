@@ -2,6 +2,8 @@
 
 import ctypes as ct
 from ctypes import wintypes as wt
+import os
+import re
 import time
 from uuid import UUID
 
@@ -15,7 +17,14 @@ from poppy.core.system_features import _windows_com_interface
 
 _TEXT_PATTERN = GUID.from_buffer_copy(UUID("32eba289-3583-42c9-9c59-3b6d9a1e9b6a").bytes_le)
 _VALUE_PATTERN = GUID.from_buffer_copy(UUID("a94cd8b1-0844-4cd6-9d2d-640537ab39e9").bytes_le)
+_INVOKE_PATTERN = GUID.from_buffer_copy(UUID("fb377fbe-8ea6-46d5-9c73-6499642d3059").bytes_le)
 MAX_EDITOR_TEXT = 8192
+_CONTROL_ROLES = {
+    50000: "button", 50002: "checkbox", 50003: "combo box", 50004: "edit", 50005: "link",
+    50007: "list item", 50008: "list", 50011: "menu item", 50013: "radio button", 50015: "slider",
+    50018: "tab list", 50019: "tab", 50020: "text", 50024: "tree item", 50025: "custom",
+    50029: "data item", 50030: "document", 50031: "split button", 50032: "window",
+}
 
 
 def _string(obj, slot):
@@ -28,6 +37,183 @@ def _string(obj, slot):
     finally:
         if value:
             api.SysFreeString(value)
+
+
+def _control_details(element):
+    method = native._uia_method
+    role_id = ct.c_int()
+    secret, offscreen = wt.BOOL(), wt.BOOL()
+    if (method(element, 21, ct.POINTER(ct.c_int))(element, ct.byref(role_id)) < 0
+            or role_id.value not in _CONTROL_ROLES):
+        return None, False
+    if method(element, 35, ct.POINTER(wt.BOOL))(element, ct.byref(secret)) < 0 or secret.value:
+        return None, True
+    if method(element, 38, ct.POINTER(wt.BOOL))(element, ct.byref(offscreen)) < 0 or offscreen.value:
+        return None, False
+    bounds = wt.RECT()
+    if method(element, 43, ct.POINTER(wt.RECT))(element, ct.byref(bounds)) < 0:
+        return None, False
+    if bounds.left >= bounds.right or bounds.top >= bounds.bottom:
+        return None, False
+    enabled = wt.BOOL()
+    focused = wt.BOOL()
+    method(element, 28, ct.POINTER(wt.BOOL))(element, ct.byref(enabled))
+    method(element, 26, ct.POINTER(wt.BOOL))(element, ct.byref(focused))
+    return {"role": _CONTROL_ROLES[role_id.value], "label": (_string(element, 23) or "")[:180],
+            "bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            "enabled": bool(enabled.value), "focused": bool(focused.value)}, False
+
+
+def _document_text(element, full, limit):
+    with native._uia_object(element, 14, (ct.c_int, 10014), (ct.POINTER(GUID), ct.byref(_TEXT_PATTERN))) as pattern:
+        if not pattern:
+            return ""
+        if full:
+            with native._uia_object(pattern, 7) as document:
+                return (native._range_text(document, limit) or "") if document else ""
+        with native._uia_object(pattern, 6) as ranges:
+            count = ct.c_int()
+            if not ranges or native._uia_method(ranges, 3, ct.POINTER(ct.c_int))(ranges, ct.byref(count)) < 0:
+                return ""
+            parts = []
+            for index in range(min(12, count.value)):
+                if limit <= 0:
+                    break
+                with native._uia_object(ranges, 4, (ct.c_int, index)) as item:
+                    text = (native._range_text(item, limit) or "").strip() if item else ""
+                if text:
+                    parts.append(text)
+                    limit -= len(text) + 1
+            return "\n".join(parts)
+
+
+def _walk_window(window, cancel, collect):
+    if not window or window[1] == os.getpid() or window != foreground_window() or cancel.is_set():
+        return False, "focus_changed"
+    method, access = native._uia_method, native._uia_object
+    deadline = time.monotonic() + 1.3
+    remaining = 260
+    depth_limited = False
+
+    def visit(walker, element, depth):
+        nonlocal remaining, depth_limited
+        if remaining <= 0 or cancel.is_set() or time.monotonic() >= deadline:
+            return False
+        remaining -= 1
+        item, private = _control_details(element)
+        if private:
+            return True
+        if item and not collect(element, item):
+            return False
+        if depth >= 17:
+            with access(walker, 4, (ct.c_void_p, element)) as child:
+                depth_limited |= bool(child)
+            return True
+        with access(walker, 4, (ct.c_void_p, element)) as first:
+            child = ct.c_void_p(first.value) if first else None
+            if child:
+                method(child, 1)(child)
+        try:
+            while child:
+                if not visit(walker, child, depth + 1):
+                    return False
+                following = ct.c_void_p()
+                method(walker, 6, ct.c_void_p, ct.POINTER(ct.c_void_p))(walker, child, ct.byref(following))
+                method(child, 2)(child)
+                child = following
+        finally:
+            if child:
+                method(child, 2)(child)
+        return True
+
+    with _windows_com_interface("e22ad333-b25f-460c-83d0-0581107395c9",
+                                "34723aff-0c9d-49d0-9896-7ab52df8cd8a") as (client, _):
+        method(client, 61, wt.DWORD)(client, 200)
+        method(client, 63, wt.DWORD)(client, 200)
+        with access(client, 6, (wt.HWND, window[0])) as root, access(client, 14) as walker:
+            if not root or not walker:
+                return False, "window_accessibility_unavailable"
+            complete = visit(walker, root, 0)
+    if window != foreground_window() or cancel.is_set():
+        return False, "focus_changed"
+    return complete and not depth_limited, ""
+
+
+def read_window(window, detail, cancel):
+    """Return a bounded UI Automation view of the same foreground window."""
+    controls, texts = [], []
+    text_remaining = 4600
+
+    def collect(element, item):
+        nonlocal text_remaining
+        if item["label"] or item["role"] in {"edit", "document"}:
+            controls.append(item)
+        if detail != "controls" and text_remaining > 0 and item["role"] in {"edit", "document"}:
+            text = _document_text(element, detail == "document", text_remaining)
+            if text and text not in texts:
+                texts.append(text)
+                text_remaining -= len(text) + 1
+        return len(controls) < 85
+
+    complete, error = _walk_window(window, cancel, collect)
+    if error:
+        return {"error": error}
+    if not controls and not texts:
+        return {"error": "window_accessibility_unavailable"}
+    result = {"controls": controls, "limited": not complete or text_remaining <= 0}
+    if texts:
+        result["text"] = "\n".join(texts)
+    return result
+
+
+_CLICK_ROLES = {"button", "link", "menu item", "split button"}
+_RISKY_CLICK = re.compile(
+    r"\b(?:apply|allow|accept|approve|authorize|buy|cancel subscription|checkout|confirm|continue|delete|done|"
+    r"download|erase|install|log out|ok|pay|post|publish|purchase|remove|reply|reset|run|save|send|"
+    r"share|sign out|submit|transfer|uninstall|upload|yes)\b", re.I)
+
+
+def click_control(window, label, cancel, *, approved=None):
+    """Invoke one visible, uniquely named Windows accessibility control."""
+    matches = []
+    normalize = lambda value: " ".join(re.findall(r"[^\W_]+", value.casefold()))
+    key = normalize(label)
+    if not key:
+        return {"error": "control_name_required"}, None
+    method = native._uia_method
+
+    def collect(element, item):
+        if item["role"] in _CLICK_ROLES and item["enabled"] and normalize(item["label"]) == key:
+            element = ct.c_void_p(element.value)
+            method(element, 1)(element)
+            matches.append((element, item))
+        return len(matches) < 2
+
+    try:
+        complete, error = _walk_window(window, cancel, collect)
+        if error:
+            return {"error": error}, None
+        if len(matches) > 1:
+            return {"error": "control_name_ambiguous"}, None
+        if not complete or not matches:
+            return {"error": "control_lookup_limited" if not complete else "control_not_found"}, None
+        element, item = matches[0]
+        evidence = window, item["label"], item["role"], tuple(item["bounds"])
+        if approved is not None and evidence != approved:
+            return {"error": "control_changed"}, None
+        if approved is None and _RISKY_CLICK.search(normalize(item["label"])):
+            return {"confirmation_required": True, "label": item["label"]}, evidence
+        current, _ = _control_details(element)
+        if current != item or foreground_window() != window or cancel.is_set():
+            return {"error": "control_changed"}, None
+        with native._uia_object(element, 14, (ct.c_int, 10000),
+                                (ct.POINTER(GUID), ct.byref(_INVOKE_PATTERN))) as invoke:
+            if not invoke or foreground_window() != window or cancel.is_set() or method(invoke, 3)(invoke) < 0:
+                return {"error": "control_invoke_unavailable"}, None
+        return {"requested": True, "label": item["label"]}, None
+    finally:
+        for element, _ in matches:
+            method(element, 2)(element)
 
 
 def _read_selection(element):

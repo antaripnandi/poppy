@@ -9,9 +9,11 @@ import time
 from uuid import uuid4
 from pywintypes import error as WindowsError
 
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu
+from PySide6.QtCore import (
+    QEasingCurve, QObject, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, QThread, QTimer, Qt, QUrl, Signal, Slot,
+)
+from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication, QPainterPath, QRegion
+from PySide6.QtWidgets import QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMenu, QVBoxLayout
 
 from poppy.core import dictation_windows as native
 from poppy.core import live_desktop as desktop
@@ -24,7 +26,8 @@ from poppy.core.live_tools import (
     request_failure, weather,
 )
 from poppy.core.screen_assistant import live_jpeg, pointer_window, screen_snapshot, send_pointer_action, visible_window_snapshot
-from poppy.ui.cursor_bubble import CursorBubble
+from poppy.core.screentime_manager import _get_idle_seconds
+from poppy.ui.cursor_bubble import CursorBubble, bubble_position
 from poppy.ui.extended_views import clean_clipboard_link
 from poppy.ui.screen_assistant import RegionPicker
 from poppy.ui.theme import set_widget_style
@@ -44,37 +47,152 @@ class Call:
 
 class LiveBubble(CursorBubble):
     def __init__(self, controller, parent):
-        super().__init__(parent, "Poppy Live", 128)
+        super().__init__(parent, "Poppy Live", 52, framed=False)
         self._controller = controller
         self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
-        self.content.setContentsMargins(8, 4, 11, 4)
+        self.content.setContentsMargins(0, 0, 0, 0)
+        self.content.setSpacing(2)
+        self._last_move_at = self._perch_until = 0.0
+        self._check_input_at = 0.0
+        self._captions_enabled = False
+        self._chip_open = False
         head = QHBoxLayout()
-        head.setSpacing(5)
+        head.addStretch(1)
         self.add_avatar(head)
-        self._avatar.setFixedSize(24, 24)
+        self._avatar.setFixedSize(52, 52)
+        self._avatar._live = True
+        head.addStretch(1)
+        self.content.addLayout(head)
+        self._chip = QFrame()
+        self._chip.setObjectName("liveCaptionChip")
+        set_widget_style(self._chip, "QFrame#liveCaptionChip { background: rgba(26, 23, 27, 235); border-radius: 10px; }")
+        chip_layout = QVBoxLayout(self._chip)
+        chip_layout.setContentsMargins(10, 5, 10, 5)
+        chip_layout.setSpacing(3)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         set_widget_style(self.status, "color: #edf0f2;")
-        head.addWidget(self.status, 1)
-        self.content.addLayout(head)
+        chip_layout.addWidget(self.status)
         self.caption = QLabel()
         self.caption.setTextFormat(Qt.TextFormat.PlainText)
         self.caption.setWordWrap(True)
+        self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        set_widget_style(self.caption, "color: #edf0f2;")
+        chip_layout.addWidget(self.caption)
         self.caption.hide()
-        self.content.addWidget(self.caption)
-        self.pinned = True
+        self.content.addWidget(self._chip)
+        self._chip.hide()
+        self._opacity = QGraphicsOpacityEffect(self._chip, opacity=0)
+        self._chip.setGraphicsEffect(self._opacity)
+        self._fade = QPropertyAnimation(self._opacity, b"opacity", self, duration=145,
+                                        easingCurve=QEasingCurve.Type.OutCubic)
+        self._fade.finished.connect(self._end_fade)
+        self._caption_timeout = QTimer(self, interval=2200, singleShot=True)
+        self._caption_timeout.timeout.connect(self.clear_caption)
         self.rejected.connect(controller.hang_up)
 
     def show_status(self, text):
         self.status.setText(text)
-        self.setFixedWidth(max(128, min(252, self.status.fontMetrics().horizontalAdvance(text) + 53))
-                           if self.caption.isHidden() else 252)
+        self.setAccessibleDescription(text)
+        self._sync_chip()
+
+    def show_caption(self, speaker, text):
+        self.caption.setText(f"{speaker} · {text[-148:]}")
+        self._caption_timeout.start()
+        self._sync_chip()
+
+    def clear_caption(self):
+        self._caption_timeout.stop()
+        self._sync_chip()
+
+    def _sync_chip(self):
+        text = self.status.text()
+        status = bool(text and text not in {"Listening", "Speaking"})
+        caption = self._captions_enabled and self._caption_timeout.isActive() and bool(self.caption.text())
+        shown = status or caption
+        if shown:
+            self.status.setVisible(status)
+            self.caption.setVisible(caption)
+            if not self._caption_timeout.isActive():
+                self.caption.clear()
+            width = 242 if caption else self.status.fontMetrics().horizontalAdvance(text) + 22
+            self._resize_about_avatar(max(52, min(242, width)))
+        if shown != self._chip_open:
+            self._chip_open = shown
+            self._fade.stop()
+            if shown:
+                self._chip.show()
+            target = float(shown)
+            if self.isVisible() and self._motion:
+                self._fade.setStartValue(self._opacity.opacity())
+                self._fade.setEndValue(target)
+                self._fade.start()
+            else:
+                self._opacity.setOpacity(target)
+                self._end_fade()
         self.fit()
 
+    def _end_fade(self):
+        if not self._chip_open:
+            self._chip.hide()
+            self.caption.hide()
+            if not self._caption_timeout.isActive():
+                self.caption.clear()
+            self.status.hide()
+            self._resize_about_avatar(52)
+            self.fit()
+
+    def _resize_about_avatar(self, width):
+        if self.width() == width:
+            return
+        offset = (self.width() - width) / 2
+        self.setFixedWidth(width)
+        if self.isVisible():
+            bounds = self.screen().availableGeometry()
+            x = min(max(self.x() + offset, bounds.left()), bounds.right() + 1 - width)
+            self._position = QPointF(x, self.y())
+            self.move(self._position.toPoint())
+
+    def fit(self):
+        self.content.invalidate()
+        height = self.content.totalHeightForWidth(self.width())
+        self.setFixedHeight(height if height >= 0 else self.content.sizeHint().height())
+        self.layout().activate()
+        self.content.activate()
+        avatar = self._avatar.geometry().translated(self._avatar.parentWidget().mapTo(self, QPoint()))
+        hit = QRegion(avatar, QRegion.RegionType.Ellipse)
+        if not self._chip.isHidden():
+            chip = QRectF(self._chip.geometry().translated(self._chip.parentWidget().mapTo(self, QPoint())))
+            path = QPainterPath()
+            path.addRoundedRect(chip, 10, 10)
+            hit |= QRegion(path.toFillPolygon().toPolygon())
+        if hit != self.mask():
+            self.setMask(hit)
+
+    def _perch(self, cursor, bounds, now, moving):
+        if moving:
+            self._last_move_at = now
+            self._perch_until = 0.0
+        elif now >= self._check_input_at:
+            self._check_input_at = now + 0.10
+            if now - self._last_move_at > 0.38 and _get_idle_seconds() < 0.15:
+                self._perch_until = now + 1.05
+        if now < self._perch_until:
+            x = bounds.right() + 1 - self.width() if cursor.x() > bounds.center().x() else bounds.left()
+            return QPoint(x, bounds.bottom() + 1 - self.height() - 18)
+        return None
+
+    def _pointer_target(self, cursor, bounds):
+        target, side = bubble_position(cursor, QSize(self._avatar.width(), self.height()), bounds, self._side)
+        x = target.x() - (self.width() - self._avatar.width()) // 2
+        target.setX(max(bounds.left(), min(x, bounds.right() + 1 - self.width())))
+        return target, side
+
     def _toggle_caption(self, visible):
-        self.caption.setVisible(visible)
-        self.show_status(self.status.text())
+        self._captions_enabled = visible
+        self._sync_chip()
 
     def contextMenuEvent(self, event):
         controller = self._controller
@@ -85,7 +203,7 @@ class LiveBubble(CursorBubble):
                        lambda: controller.toggle_mute(not controller._muted))
         captions = menu.addAction("Captions")
         captions.setCheckable(True)
-        captions.setChecked(not self.caption.isHidden())
+        captions.setChecked(self._captions_enabled)
         captions.toggled.connect(self._toggle_caption)
         menu.addAction("Share screen area", controller.share_area)
         if controller._pending_urls:
@@ -96,8 +214,12 @@ class LiveBubble(CursorBubble):
             menu.addAction("Clear saved conversation", controller.clear_history)
         menu.addSeparator()
         menu.addAction("Hang up", controller.hang_up)
-        menu.exec(event.globalPos())
-        menu.deleteLater()
+        self.pinned = True
+        try:
+            menu.exec(event.globalPos())
+        finally:
+            self.pinned = False
+            menu.deleteLater()
 
 
 class LiveAssistant(QObject):
@@ -123,6 +245,8 @@ class LiveAssistant(QObject):
         self._history = None
         self._recorded_turn = False
         self._pending_recycle = None
+        self._pending_click = None
+        self._app_control = False
         self._last_scroll = None
         self._muted = False
         self._voice_open = False
@@ -156,6 +280,8 @@ class LiveAssistant(QObject):
         self._history = LiveHistory() if config.get("live_remember", False) else None
         self._recorded_turn = False
         self._pending_recycle = None
+        self._pending_click = None
+        self._app_control = bool(config.get("live_app_control", False))
         self._last_scroll = None
         self._window = self._edit = self._file = None
         self._named_destination = False
@@ -170,7 +296,7 @@ class LiveAssistant(QObject):
             self._bubble = LiveBubble(self, self._notch)
         bubble = self._bubble
         self._dismiss_status.stop()
-        bubble.caption.clear()
+        bubble.clear_caption()
         bubble.setToolTip("Gemini receives audio during this conversation")
         self._status("Connecting")
         bubble.present()
@@ -183,7 +309,7 @@ class LiveAssistant(QObject):
             self._devices.audioOutputsChanged.connect(self._queue_device_refresh)
         self._thread = thread = QThread(self)
         worker = self._worker = LiveConversation(
-            key, declarations(tavily), headphones=headphones, google_search=not tavily,
+            key, declarations(tavily, app_control=self._app_control), headphones=headphones, google_search=not tavily,
             roman=config.get("output_script") == "roman",
             idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3,
             input_id=bytes(self._devices.defaultAudioInput().id()),
@@ -198,6 +324,8 @@ class LiveAssistant(QObject):
         self.send_image.connect(worker.share_image)
         self.send_image_response.connect(worker.respond_with_image)
         worker.status.connect(self._status)
+        worker.input_level.connect(bubble._avatar.mic_level)
+        worker.output_level.connect(bubble._avatar.voice_level)
         worker.audio_mode.connect(self._audio_mode)
         worker.search_limited.connect(self._search_limited)
         worker.caption.connect(self._caption)
@@ -391,6 +519,7 @@ class LiveAssistant(QObject):
                 return
             if phrase in {"stop", "stop working", "cancel that", "cancel task"}:
                 self._pending_recycle = None
+                self._pending_click = None
                 self._cancel_all(reply=True)
                 self._speech = ""
                 self._status("Task canceled")
@@ -398,9 +527,7 @@ class LiveAssistant(QObject):
         else:
             self._reply = self._merge_caption(self._reply, text)
             shown = self._reply
-        self._bubble.caption.setText(f"{speaker} · {shown[-360:]}")
-        if not self._bubble.caption.isHidden():
-            self._bubble.fit()
+        self._bubble.show_caption(speaker, shown)
         self._advance()
 
     @staticmethod
@@ -432,6 +559,7 @@ class LiveAssistant(QObject):
     def _reset_connection(self):
         self._voice_open = False
         self._pending_recycle = None
+        self._pending_click = None
         self._last_scroll = None
         self._interrupted()
         self._focus = self._foreground = self._window = None
@@ -498,7 +626,7 @@ class LiveAssistant(QObject):
                                      "switch_window", "open_file", "poppy_tab", "focus_timer", "switch_browser_tab",
                                      "scroll_window", "media_playback", "close_window", "move_pointer", "confirm_recycle",
                                      "look_at_screen", "system_volume", "system_brightness", "sticky_note",
-                                     "clean_copied_link"}
+                                     "clean_copied_link", "act_in_app", "confirm_click"}
             effect = ("edit" if call.name in {"insert_text", "revise_text", "undo_edit"} else
                       call.name if call.name == "look_at_screen" else (call.name, tuple(sorted(call.args.items()))))
             if mutating and effect in self._performed:
@@ -563,6 +691,17 @@ class LiveAssistant(QObject):
         if name == "system_brightness":
             self._set_brightness(call)
             return
+        click_target = None
+        if name in {"act_in_app", "confirm_click"}:
+            pending, self._pending_click = self._pending_click, None
+            if not self._app_control:
+                self._result(call, {"error": "app_control_disabled"})
+                return
+            if name == "confirm_click":
+                if pending is None or time.monotonic() >= pending[1] or self._foreground != pending[0][0]:
+                    self._result(call, {"error": "no_pending_control"})
+                    return
+                click_target = pending[0]
         recycle_target = None
         if name == "prepare_recycle":
             self._pending_recycle = None
@@ -622,7 +761,8 @@ class LiveAssistant(QObject):
 
             pythoncom.CoInitialize()
             try:
-                result, local = self._run_tool(call, foreground, focus, window, edit, file, research, urls, recycle_target)
+                result, local = self._run_tool(call, foreground, focus, window, edit, file, research, urls, recycle_target,
+                                               click_target=click_target)
             except Exception as error:
                 result, local = {"error": request_failure(error)}, None
                 _LOG.debug("Live tool %s failed (%s)", name, type(error).__name__)
@@ -655,7 +795,7 @@ class LiveAssistant(QObject):
                       "actual_percent": value}
         self._complete(call, result, None)
 
-    def _run_tool(self, call, foreground, focus, window, last_edit, file, research, urls, recycle_target):
+    def _run_tool(self, call, foreground, focus, window, last_edit, file, research, urls, recycle_target, *, click_target=None):
         name, args, cancel = call.name, call.args, call.cancelled
         if cancel.is_set():
             return {"error": "cancelled"}, None
@@ -682,8 +822,16 @@ class LiveAssistant(QObject):
             verified = (percent == int(args["level"]) if operation == "set"
                         else muted == (operation == "mute") if operation in {"mute", "unmute"} else True)
             return {"verified": verified, "percent": percent, "muted": muted}, None
+        if name == "where_now":
+            return desktop.window_context(window or foreground), None
         if name == "list_windows":
-            return {"windows": [title[:140] for _, title in desktop.current_desktop_windows()[:25]]}, None
+            return desktop.list_windows(cancel), None
+        if name == "read_window":
+            return desktop.live_accessibility.read_window(window or foreground, args["detail"], cancel), None
+        if name == "act_in_app":
+            return desktop.live_accessibility.click_control(window or foreground, args["label"], cancel)
+        if name == "confirm_click":
+            return desktop.live_accessibility.click_control(click_target[0], click_target[1], cancel, approved=click_target)
         if name == "media_playback":
             return self._notch.media_manager.control_playback(args["operation"], args.get("source"), cancel), None
         if name == "open_app":
@@ -746,6 +894,9 @@ class LiveAssistant(QObject):
             elif call.name == "prepare_recycle":
                 self._pending_recycle = local, time.monotonic() + 35
                 self._status("Confirm recycle")
+            elif call.name == "act_in_app":
+                self._pending_click = local, time.monotonic() + 20
+                self._status(f"Confirm click · {local[1][:48]}")
         if result.get("sources"):
             self._show_sources(result["sources"])
         self._result(call, result)
@@ -785,6 +936,7 @@ class LiveAssistant(QObject):
     def hang_up(self):
         self._start_pending = None
         self._pending_recycle = None
+        self._pending_click = None
         self._device_refresh.stop()
         self._dismiss_status.stop()
         if not self._active:
@@ -796,7 +948,7 @@ class LiveAssistant(QObject):
         if self._picker is not None:
             self._picker.reject()
         self._bubble.hide()
-        self._bubble.caption.clear()
+        self._bubble.clear_caption()
         self.stop_worker.emit()
 
     @Slot(str)
@@ -807,13 +959,14 @@ class LiveAssistant(QObject):
             self._cancel_all(reply=False)
             if self._picker is not None:
                 self._picker.reject()
-            self._bubble.caption.clear()
+            self._bubble.clear_caption()
             self._bubble.show_status(message or "Call ended")
             self._bubble.avatar_state("idle")
             self._bubble.present()
             self._dismiss_status.start()
         self._speech = self._reply = ""
         self._pending_recycle = None
+        self._pending_click = None
         self._edit = self._file = self._window = self._research = None
 
     @Slot()

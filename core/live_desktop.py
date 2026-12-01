@@ -17,7 +17,7 @@ from pywintypes import error as WindowsError
 from poppy.core import dictation_windows as native
 from poppy.core import live_accessibility
 from poppy.core.desktop_actions import foreground_window, launch_app, shell_app, type_in_field
-from poppy.core.system_features import AppLauncherIndexer, current_desktop_windows
+from poppy.core.system_features import AppLauncherIndexer, current_desktop_windows, window_exe_path
 
 
 def words(value):
@@ -56,6 +56,33 @@ def _app_windows(label):
         if process_name in names:
             candidates.append(((hwnd, pid), title))
     return candidates
+
+
+def window_context(window):
+    if not window or window[1] == os.getpid() or foreground_window() != window:
+        return {"error": "focus_changed"}
+    exe = window_exe_path(window[0])
+    title = win32gui.GetWindowText(window[0])[:180]
+    return ({"app": Path(exe).stem if exe else "", "title": title} if foreground_window() == window
+            else {"error": "focus_changed"})
+
+
+def list_windows(cancel):
+    active = foreground_window()
+    results = []
+    for hwnd, title in current_desktop_windows()[:25]:
+        if cancel.is_set():
+            return {"error": "cancelled"}
+        if not win32gui.IsWindow(hwnd):
+            continue
+        try:
+            bounds = list(win32gui.GetWindowRect(hwnd))
+            minimized = bool(win32gui.IsIconic(hwnd))
+        except WindowsError:
+            continue
+        results.append({"title": title[:140], "app": Path(window_exe_path(hwnd)).stem,
+                        "bounds": bounds, "active": bool(active and active[0] == hwnd), "minimized": minimized})
+    return {"windows": results}
 
 
 def _activate(window):

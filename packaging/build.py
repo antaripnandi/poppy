@@ -25,8 +25,6 @@ AVATAR = "assets/branding/poppy-avatar.png"
 RESOURCES = (
     "config.json", AVATAR, "assets/sounds/chime.wav",
     "assets/weather-cities.tsv.gz", "assets/weather-cities-LICENSE.txt",
-    "assets/assistant/jarvis/cursor.png", "assets/assistant/jarvis/NOTICE.md",
-    "assets/assistant/jarvis/LICENSE", "assets/assistant/jarvis/jarvis.js", "assets/assistant/jarvis/12-sidekick.js",
     "assets/fonts/RubikSprayPaint-Regular.ttf", "assets/fonts/RubikSprayPaint-OFL.txt",
 )
 RUNTIME_PACKAGES = (

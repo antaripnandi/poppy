@@ -32,7 +32,14 @@ TOOLS = {
         ("query", 350), ("domain?", 120)), True),
     "look_at_screen": Tool("Look once at the active window when explicitly asked to see the screen. Use target "
                            "display only when the user asks for the whole monitor or screen.", (("target", 7),)),
-    "list_windows": Tool("List titles of open windows on the current Windows desktop when asked."),
+    "where_now": Tool("Identify the focused Windows app and window title when the user asks what is open or focused."),
+    "list_windows": Tool("List open windows on the current Windows desktop with their titles and foreground status."),
+    "read_window": Tool("Read Windows accessibility information for the foreground window when explicitly requested. "
+                        "Use detail controls for labels and roles, text for visible document text, or document only "
+                        "if asked for the whole document including text below the fold.", (("detail", 8),)),
+    "act_in_app": Tool("Click one visible, uniquely named button, link, or menu item in the focused app. "
+                       "Pass its exact spoken label.", (("label", 180),)),
+    "confirm_click": Tool("Confirm the pending click only after the user separately says Confirm click."),
     "extract_page": Tool("Read a previously returned public search result. Pass its exact URL.", (
         ("url", 1200), ("query?", 240)), True),
     "open_app": Tool("Launch or switch to a named Windows app. Pass the app name spoken by the user.", (("app", 90),)),
@@ -80,17 +87,23 @@ TOOLS = {
 }
 
 
-def declarations(tavily):
+_ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
+                ("read_window", "detail"): ["controls", "text", "document"]}
+
+
+def declarations(tavily, *, app_control=False):
     return [{
         "name": name,
         "description": tool.description,
         "parameters": {"type": "OBJECT",
-                       "properties": {field.rstrip("?"): {
-                           "type": "STRING", **({"enum": ["window", "display"]} if name == "look_at_screen" else {})
-                       } for field, _ in tool.fields},
+                       "properties": {field.rstrip("?"): (
+                           {"type": "STRING", "enum": _ENUM_FIELDS[name, field]} if (name, field) in _ENUM_FIELDS
+                           else {"type": "STRING"}) for field, _ in tool.fields},
                        "required": [field for field, _ in tool.fields if not field.endswith("?")]},
         **({"behavior": "NON_BLOCKING"} if tool.background else {}),
-    } for name, tool in TOOLS.items() if tavily or name not in {"search_web", "extract_page"}]
+    } for name, tool in TOOLS.items()
+        if (tavily or name not in {"search_web", "extract_page"})
+        and (app_control or name not in {"act_in_app", "confirm_click"})]
 
 
 def arguments(name, supplied, tavily):
@@ -185,6 +198,32 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
     if name == "look_at_screen":
         scope = screen_request(speech)
         return bool(scope and (args["target"] == "window" or args["target"] == scope))
+    if name == "where_now":
+        return bool(re.fullmatch(
+            r"(?:(?:hey poppy|poppy|please|(?:can|could|would) you|tell me) )*"
+            r"(?:where am i|what (?:app|application|window) (?:is (?:open|active|focused)|am i (?:in|using))|"
+            r"(?:which|what) window (?:has focus|is in front))", words(speech)))
+    if name == "read_window":
+        scope = words(speech)
+        inspect = bool(re.match(
+            r"^(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*"
+            r"(?:read|inspect|list|show me|what|which)\b", scope))
+        if not inspect or not said(("this window", "current window", "active window", "foreground window",
+                                    "this page", "this app", "this document")):
+            return False
+        if args["detail"] == "controls":
+            return True
+        if not said(("read", "text", "contents")):
+            return False
+        return args["detail"] == "text" or (args["detail"] == "document" and said(
+            ("whole", "entire", "full", "off screen", "below the fold")))
+    if name == "act_in_app":
+        label = words(args["label"])
+        return bool(label and re.fullmatch(
+            rf"(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*(?:click|press|select) "
+            rf"(?:on )?(?:the )?{re.escape(label)}(?: (?:button|link|menu item))?(?: please)?", words(speech)))
+    if name == "confirm_click":
+        return words(speech) == "confirm click"
     if name == "list_windows":
         return said(("windows", "apps", "applications")) and said(("open", "running", "list", "show", "what", "which"))
     if name == "open_app":

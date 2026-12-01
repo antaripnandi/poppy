@@ -3,14 +3,13 @@
 import time
 
 from PySide6.QtCore import QPoint, QPointF, QRect, Qt, QTimer
-from PySide6.QtGui import QCursor, QGuiApplication, QPixmap
-from PySide6.QtWidgets import QDialog, QFrame, QLabel, QVBoxLayout
+from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtWidgets import QDialog, QFrame, QVBoxLayout
 
-from poppy.core.storage import resource_path
+from poppy.core.system_controls import system_animations_enabled
+from poppy.core.system_features import ScreenCaptureShield
+from poppy.ui.poppy_avatar import PoppyAvatarWidget
 from poppy.ui.theme import set_widget_style
-
-
-_AVATAR_STATES = {"idle": (0, 1), "listen": (1, 288), "think": (289, 288), "talk": (577, 288)}
 
 
 def bubble_position(cursor, size, bounds, side):
@@ -31,9 +30,7 @@ def bubble_position(cursor, size, bounds, side):
 
 
 class CursorBubble(QDialog):
-    _sheet = None
-
-    def __init__(self, parent, name, width):
+    def __init__(self, parent, name, width, *, framed=True):
         super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
                          Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle(name)
@@ -46,46 +43,29 @@ class CursorBubble(QDialog):
         self._side = 1
         self._position = QPointF()
         self._last_cursor = None
-        self._avatar_state = "idle"
-        self._avatar_start = 0.0
-        self._avatar_frame = -1
+        self._tick_at = 0.0
+        self._motion = True
+        self._shielded_window = None
         self._following = QTimer(self, interval=16, timerType=Qt.TimerType.PreciseTimer)
         self._following.timeout.connect(self._follow)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         surface = QFrame()
-        surface.setObjectName("cursorBubble")
-        set_widget_style(surface, "QFrame#cursorBubble { background: #181b20; border-radius: 14px; }")
+        if framed:
+            surface.setObjectName("cursorBubble")
+            set_widget_style(surface, "QFrame#cursorBubble { background: #181b20; border-radius: 14px; }")
         outer.addWidget(surface)
         self.content = QVBoxLayout(surface)
         self.content.setContentsMargins(11, 8, 11, 8)
         self.content.setSpacing(6)
 
     def add_avatar(self, row):
-        self._avatar = QLabel()
-        self._avatar.setFixedSize(36, 36)
-        self._avatar.setScaledContents(True)
-        self._avatar.setAccessibleName("Jarvis cursor avatar")
+        self._avatar = PoppyAvatarWidget(self)
         row.addWidget(self._avatar)
-        self._draw_avatar()
 
     def avatar_state(self, state):
-        if state != self._avatar_state:
-            self._avatar_state = state
-            self._avatar_start = time.monotonic()
-            self._draw_avatar()
-
-    def _draw_avatar(self):
-        first, count = _AVATAR_STATES[self._avatar_state]
-        frame = first + min(count - 1, int((time.monotonic() - self._avatar_start) * 24))
-        if frame == self._avatar_frame:
-            return
-        if CursorBubble._sheet is None:
-            CursorBubble._sheet = QPixmap(str(resource_path("assets/assistant/jarvis/cursor.png")))
-        sprite = CursorBubble._sheet.copy(frame % 18 * 72, frame // 18 * 72, 72, 72)
-        self._avatar.setPixmap(sprite)
-        self._avatar_frame = frame
+        self._avatar.set_state(state)
 
     def present(self, *, activate=False):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not activate)
@@ -93,9 +73,15 @@ class CursorBubble(QDialog):
             self._cursor_screen = None
             self._side = 1
             self._last_cursor = None
+            self._motion = system_animations_enabled()
+            self._tick_at = time.monotonic()
             self.fit()
             self._follow()
             self.show()
+            if QGuiApplication.platformName() == "windows":
+                hwnd = int(self.winId())
+                if hwnd != self._shielded_window and ScreenCaptureShield.set_shield(hwnd, True):
+                    self._shielded_window = hwnd
         if activate:
             self.raise_()
             self.activateWindow()
@@ -105,10 +91,18 @@ class CursorBubble(QDialog):
         self.layout().activate()
         self.adjustSize()
 
+    def _perch(self, cursor, bounds, now, moving):
+        return None
+
+    def _pointer_target(self, cursor, bounds):
+        return bubble_position(cursor, self.size(), bounds, self._side)
+
     def _follow(self):
-        if hasattr(self, "_avatar"):
-            self._draw_avatar()
+        now = time.monotonic()
         cursor = QCursor.pos()
+        if hasattr(self, "_avatar"):
+            self._avatar.tick(cursor, min(0.05, now - self._tick_at), self._motion)
+        self._tick_at = now
         pinned = self.pinned and self.isVisible()
         display = self.screen() if pinned else QGuiApplication.screenAt(cursor) or QGuiApplication.primaryScreen()
         if display is None:
@@ -122,14 +116,17 @@ class CursorBubble(QDialog):
             self._position = QPointF(parked)
             return
         changed_screen = display != self._cursor_screen
-        moving_gently = self._last_cursor is not None and (cursor - self._last_cursor).manhattanLength() <= 8
+        movement = (cursor - self._last_cursor).manhattanLength() if self._last_cursor is not None else 100
         self._last_cursor = cursor
-        if not changed_screen and self.isVisible():
+        perch = self._perch(cursor, bounds, now, movement > 0)
+        if perch is None and not changed_screen and self.isVisible():
             frame = self.frameGeometry()
-            if self.editing or frame.contains(cursor) or (moving_gently and frame.adjusted(-14, -9, 14, 9).contains(cursor)):
+            if self.editing or frame.contains(cursor) or (movement <= 8 and frame.adjusted(-14, -9, 14, 9).contains(cursor)):
                 return
-        target, side = bubble_position(cursor, self.size(), bounds, self._side)
-        if changed_screen or side != self._side:
+        target, side = self._pointer_target(cursor, bounds)
+        if perch is not None:
+            target = perch
+        if changed_screen or side != self._side or not self._motion:
             self._position = QPointF(target)
         else:
             self._position += (QPointF(target) - self._position) * 0.3
