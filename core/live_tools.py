@@ -161,9 +161,9 @@ def needs_opened_editor(speech):
 
 
 def screen_request(speech):
-    phrase = words(speech)
+    phrase = command_words(speech)
     match = re.search(
-        r"^(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*"
+        r"^"
         r"(?:look at|see|read|describe|show me|check|inspect|what s on|what is on|"
         r"what (?:can|do) you see on|what am i looking at on) "
         r"(?:(?:my|the|this) )?(?:(whole|entire|full) )?(?:(screen|desktop|display|monitor)|"
@@ -193,6 +193,12 @@ def spoken_level(value, speech, control):
         speech.strip().casefold()))
 
 
+def command_words(speech):
+    phrase = words(speech)
+    phrase = re.sub(r"^(?:(?:hey poppy|poppy|okay|ok|please|just|go ahead and|(?:can|could|would) you) )+", "", phrase)
+    return re.sub(r"(?: (?:for me|please|right now|now))+$", "", phrase)
+
+
 def local_permission(name, args, speech, *, prior_urls, prior_file):
     """Scope desktop effects to the actual current speech, never page or model text."""
     said = lambda phrases: any(mentioned(word, speech) for word in phrases)
@@ -207,14 +213,13 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return bool(scope and (args["target"] == "window" or args["target"] == scope))
     if name == "where_now":
         return bool(re.fullmatch(
-            r"(?:(?:hey poppy|poppy|please|(?:can|could|would) you|tell me) )*"
-            r"(?:where am i|what (?:app|application|window) (?:is (?:open|active|focused)|am i (?:in|using))|"
-            r"(?:which|what) window (?:has focus|is in front))", words(speech)))
+            r"(?:tell me )?(?:where am i|what (?:app|application|window|browser) "
+            r"(?:is (?:open|active|focused)|am i (?:in|using))|(?:which|what) window (?:has focus|is in front))",
+            command_words(speech)))
     if name == "read_window":
-        scope = words(speech)
+        scope = command_words(speech)
         inspect = bool(re.match(
-            r"^(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*"
-            r"(?:read|inspect|list|show me|what|which)\b", scope))
+            r"^(?:read|inspect|list|show me|what|which)\b", scope))
         if not inspect or not said(("this window", "current window", "active window", "foreground window",
                                     "this page", "this app", "this document")):
             return False
@@ -227,8 +232,8 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
     if name == "act_in_app":
         label = words(args["label"])
         return bool(label and re.fullmatch(
-            rf"(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*(?:click|press|select) "
-            rf"(?:on )?(?:the )?{re.escape(label)}(?: (?:button|link|menu item))?(?: please)?", words(speech)))
+            rf"(?:click|press|select|tap) (?:on )?(?:the )?{re.escape(label)}(?: (?:button|link|menu item))?",
+            command_words(speech)))
     if name == "confirm_click":
         return words(speech) == "confirm click"
     if name == "press_enter":
@@ -236,9 +241,9 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         if args["operation"] == "confirm":
             return phrase in {"confirm enter", "confirm send"}
         return args["operation"] == "prepare" and bool(re.search(
-            r"(?:^(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*|\b(?:and(?: then)?|then) )"
+            r"(?:^|\b(?:and(?: then)?|then) )"
             r"(?:(?:press|hit) (?:the )?(?:enter|return)(?: key)?|send (?:it|this|(?:the|this) (?:draft|message)))"
-            r"(?: to send(?: it| (?:the|this) (?:draft|message))?)?(?: please)?$", phrase))
+            r"(?: to send(?: it| (?:the|this) (?:draft|message))?)?$", command_words(speech)))
     if name == "tab_action":
         app = args.get("app", "")
         aliases = app_names(app) if app else ()
@@ -246,19 +251,18 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         if app and not target:
             return False
         operation = {
-            "new": r"(?:(?:open|create|add|make) )?(?:a |another )?new (?:browser )?tab",
-            "next": r"(?:(?:go|switch|move) to )?(?:the )?next tab",
-            "previous": r"(?:(?:go|switch|move) to )?(?:the )?previous tab",
+            "new": r"(?:(?:open(?: up)?|create|add|make) )?(?:a |another )?new (?:browser )?tab",
+            "next": r"(?:(?:go|switch|move) to )?(?:the |my )?next tab",
+            "previous": r"(?:(?:go|switch|move) to )?(?:the |my )?(?:previous|prior) tab",
             "close": r"close (?:(?:the|my) )?(?:current |active |this )?tab",
-            "reopen": r"(?:reopen|re open|restore) (?:the )?(?:last )?(?:closed )?tab",
+            "reopen": r"(?:reopen|re open|restore) (?:the |my )?(?:last )?(?:closed )?tab",
         }.get(args["operation"])
         if not operation or (not app and mentioned("browser", speech)):
             return False
-        opening = rf"(?:(?:open|launch|switch to) (?:{target}) (?:and(?: then)?|then) )?" if target else ""
-        destination = rf"(?: (?:in|on) (?:the |my )?(?:{target}))?" if target else ""
+        opening = rf"(?:(?:open(?: up)?|launch|switch to) (?:{target}) (?:and(?: then)?|then) )?" if target else ""
+        destination = rf"(?: (?:in|on|inside) (?:the |my )?(?:{target}))?" if target else ""
         return bool((not app or any(mentioned(alias, speech) for alias in aliases)) and re.fullmatch(
-            rf"(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*{opening}{operation}{destination}(?: please)?",
-            words(speech)))
+            rf"{opening}{operation}{destination}", command_words(speech)))
     if name == "list_windows":
         return said(("windows", "apps", "applications")) and said(("open", "running", "list", "show", "what", "which"))
     if name == "open_app":

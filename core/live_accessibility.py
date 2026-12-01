@@ -173,6 +173,49 @@ _RISKY_CLICK = re.compile(
     r"share|sign out|submit|transfer|uninstall|upload|yes)\b", re.I)
 
 
+def _find_named_control(window, label, cancel, collect):
+    """Ask UIA for the requested name without scanning every control over COM."""
+    if not window or window[1] == os.getpid() or window != foreground_window() or cancel.is_set():
+        return False, "focus_changed"
+    method, access = native._uia_method, native._uia_object
+    api = native._oleaut()
+    api.SysAllocString.argtypes = (ct.c_wchar_p,)
+    api.SysAllocString.restype = ct.c_void_p
+    value = native._Variant()
+    value.type = 8  # VT_BSTR
+    value.data[0] = api.SysAllocString(label)
+    if not value.data[0]:
+        return False, "window_accessibility_unavailable"
+    try:
+        with _windows_com_interface("e22ad333-b25f-460c-83d0-0581107395c9",
+                                    "34723aff-0c9d-49d0-9896-7ab52df8cd8a") as (client, _):
+            method(client, 61, wt.DWORD)(client, 250)
+            method(client, 63, wt.DWORD)(client, 350)
+            # UIA_NamePropertyId = 30005, IgnoreCase = 1, TreeScope_Descendants = 4.
+            with access(client, 6, (wt.HWND, window[0])) as root, access(
+                    client, 24, (ct.c_int, 30005), (native._Variant, value), (ct.c_int, 1)) as condition:
+                if not root or not condition:
+                    return False, "window_accessibility_unavailable"
+                with access(root, 6, (ct.c_int, 4), (ct.c_void_p, condition)) as elements:
+                    count = ct.c_int()
+                    if not elements or method(elements, 3, ct.POINTER(ct.c_int))(elements, ct.byref(count)) < 0:
+                        return False, "control_lookup_limited"
+                    if not 0 <= count.value <= 64:
+                        return False, "control_lookup_limited"
+                    for index in range(count.value):
+                        if cancel.is_set():
+                            return False, "cancelled"
+                        with access(elements, 4, (ct.c_int, index)) as element:
+                            if not element:
+                                return False, "control_lookup_limited"
+                            item, _ = _control_details(element)
+                            if item and not collect(element, item):
+                                return False, ""
+    finally:
+        api.VariantClear(ct.byref(value))
+    return (True, "") if foreground_window() == window and not cancel.is_set() else (False, "focus_changed")
+
+
 def click_control(window, label, cancel, *, approved=None):
     """Invoke one visible, uniquely named Windows accessibility control."""
     matches = []
@@ -190,7 +233,10 @@ def click_control(window, label, cancel, *, approved=None):
         return len(matches) < 2
 
     try:
-        complete, error = _walk_window(window, cancel, collect)
+        complete, error = _find_named_control(window, label, cancel, collect)
+        if not matches and (not error or error == "control_lookup_limited"):
+            # Names that differ from speech only in punctuation still resolve through the bounded walker.
+            complete, error = _walk_window(window, cancel, collect)
         if error:
             return {"error": error}, None
         if len(matches) > 1:

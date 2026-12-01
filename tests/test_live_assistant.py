@@ -195,6 +195,7 @@ def test_risky_windows_click_rechecks_the_control_and_only_invokes_once(monkeypa
         yield element
 
     monkeypatch.setattr(uia, "_walk_window", walk)
+    monkeypatch.setattr(uia, "_find_named_control", lambda target, label, cancel, collect: walk(target, cancel, collect))
     monkeypatch.setattr(uia, "foreground_window", lambda: window)
     monkeypatch.setattr(uia, "_control_details", lambda _: (matches[0], False))
     monkeypatch.setattr(uia.native, "_uia_method", method)
@@ -511,6 +512,48 @@ def test_model_call_waits_for_input_transcript_and_is_dispatched_once(audit_app,
     assert dispatched[0].args == {"text": "hello"}
     controller._calls([{**call, "id": "43"}])
     assert responses[0]["response"]["error"] == "already_attempted_in_this_turn"
+    controller.hang_up()
+    parent.close()
+
+
+def test_provider_turn_complete_does_not_erase_late_command_words(audit_app, monkeypatch):
+    parent, controller = _controller()
+    dispatched = []
+    monkeypatch.setattr(controller, "_dispatch", dispatched.append)
+    controller._voice_activity(True)
+    controller._caption("You", "Hey Poppy, can you open up Notepad")
+    controller._voice_activity(False)
+    controller._calls([{"id": "open", "name": "open_app", "args": {"app": "Notepad"}}])
+    controller._turn_complete()
+    controller._caption("You", "and then make a new tab for me?")
+    controller._calls([{"id": "tab", "name": "tab_action", "args": {"app": "Notepad", "operation": "new"}}])
+    assert [call.name for call in dispatched] == ["open_app", "tab_action"]
+    controller._voice_activity(True)
+    controller._caption("You", "What's the weather?")
+    assert "notepad" not in controller._speech.casefold()
+    controller.hang_up()
+    parent.close()
+
+
+def test_permission_failure_is_visible_and_repeated_call_fails_immediately(audit_app, monkeypatch):
+    parent, controller = _controller()
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    responses = []
+    controller.send_response.connect(responses.append)
+    controller._caption("You", "How do I open Notepad?")
+    request = {"id": "blocked", "name": "open_app", "args": {"app": "Notepad"}}
+    controller._calls([request])
+    assert not responses
+    clock[0] += 3.1
+    controller._advance()
+    assert responses[-1]["response"] == {"error": "voice_request_did_not_match_tool", "do_not_retry": True}
+    controller._status("Speaking")
+    assert controller._bubble.status.text() == "Command wording wasn’t recognized"
+    controller._calls([{**request, "id": "retry"}])
+    assert responses[-1]["response"] == {"error": "already_rejected_in_this_turn", "do_not_retry": True}
+    controller._voice_activity(True)
+    assert not controller._feedback
     controller.hang_up()
     parent.close()
 

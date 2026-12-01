@@ -34,6 +34,29 @@ from poppy.ui.theme import set_widget_style
 
 
 _LOG = logging.getLogger(__name__)
+_TOOL_FEEDBACK = {
+    "voice_request_not_heard": "No usable voice transcript",
+    "voice_request_did_not_match_tool": "Command wording wasn’t recognized",
+    "focus_changed": "Window focus changed",
+    "focus_not_verified": "Windows didn’t focus the app",
+    "app_not_found": "App wasn’t found on this PC",
+    "requested_destination_not_focused": "Requested app isn’t focused",
+    "requested_app_not_focused": "Requested app isn’t focused",
+    "focus_an_editable_field": "Focus an editable field",
+    "focus_discord_message_box": "Focus the Discord message box",
+    "focus_a_browser_or_notepad": "Focus a browser or Notepad",
+    "notepad_tabs_unavailable": "Windows couldn’t read the Notepad tabs",
+    "input_blocked": "Windows blocked keyboard input",
+    "no_recent_draft": "No recent Poppy draft",
+    "no_pending_enter": "No Enter request to confirm",
+    "draft_or_focus_changed": "Draft or focus changed",
+    "app_control_disabled": "Allow app control is off",
+    "control_not_found": "Named control wasn’t found",
+    "control_name_ambiguous": "More than one control matches",
+    "control_lookup_limited": "Windows couldn’t finish reading controls",
+    "control_invoke_unavailable": "Windows couldn’t activate that control",
+    "tool_timed_out": "The Windows action timed out",
+}
 
 
 @dataclass
@@ -252,6 +275,12 @@ class LiveAssistant(QObject):
         self._last_scroll = None
         self._muted = False
         self._voice_open = False
+        self._provider_activity = False
+        self._denied = set()
+        self._display_status = ""
+        self._feedback = ""
+        self._feedback_timer = QTimer(self, interval=3600, singleShot=True)
+        self._feedback_timer.timeout.connect(self._clear_feedback)
         self._device_refresh = QTimer(self, interval=180, singleShot=True)
         self._device_refresh.timeout.connect(self._refresh_audio_devices)
         self._dismiss_status = QTimer(self, interval=6000, singleShot=True)
@@ -274,6 +303,9 @@ class LiveAssistant(QObject):
         self._active = True
         self._muted = False
         self._voice_open = False
+        self._provider_activity = False
+        self._feedback_timer.stop()
+        self._feedback = ""
         self._action_at = 0.0
         self._call_count = 0
         self._capture_focus()
@@ -292,6 +324,7 @@ class LiveAssistant(QObject):
         self._pending_urls = {}
         self._seen = set()
         self._performed = set()
+        self._denied.clear()
         self._research = Research(tavily) if tavily else None
         self._tavily = bool(tavily)
         self._google_search_limited = False
@@ -431,10 +464,11 @@ class LiveAssistant(QObject):
         self._bubble.present()
 
     def _look_at_screen(self, call):
-        if self._picker is not None or self._foreground is None:
+        window = self._window or self._foreground
+        if self._picker is not None or window is None:
             self._result(call, {"error": "focus_a_window_first"})
             return
-        session, window = self._thread, self._foreground
+        session = self._thread
         display = call.args["target"] == "display"
         call.deadline = time.monotonic() + 2
         self._jobs[call.id] = call
@@ -478,20 +512,32 @@ class LiveAssistant(QObject):
     def _status(self, text):
         if self._bubble is None or not self._active:
             return
-        self._bubble.show_status(text)
+        self._display_status = text
+        self._bubble.show_status(self._feedback if self._feedback and text in {"Listening", "Speaking"} else text)
         self._bubble.avatar_state({"Listening": "listen", "Speaking": "talk", "Connecting": "think",
                                    "Reconnecting": "think", "Working": "think", "Searching": "think"}.get(text, "idle"))
 
     @Slot()
+    def _clear_feedback(self):
+        if self._feedback:
+            self._feedback = ""
+            self._status(self._display_status)
+
+    @Slot()
     def _speech_started(self):
-        if self._active and not self._muted:
+        if self._active and not self._muted and not self._voice_open:
             self._capture_focus()
 
     @Slot(bool)
     def _voice_activity(self, speaking):
         if self._active and not self._muted:
+            self._provider_activity = True
+            if speaking and self._voice_open:
+                return
             self._voice_open = speaking
             if speaking:
+                self._feedback_timer.stop()
+                self._clear_feedback()
                 self._capture_focus()
                 self._cancel_all(reply=False)
                 self._speech = self._reply = ""
@@ -509,6 +555,7 @@ class LiveAssistant(QObject):
             if self._new_turn:
                 self._speech = self._reply = ""
                 self._performed.clear()
+                self._denied.clear()
                 self._window = None
                 self._named_destination = False
                 self._file = None
@@ -549,7 +596,8 @@ class LiveAssistant(QObject):
         if (self._history is not None and not self._voice_open
                 and self._history.record(self._speech, self._reply, replace=self._recorded_turn)):
             self._recorded_turn = True
-        self._new_turn = True
+        if not self._provider_activity and not (self._jobs or self._waiting):
+            self._new_turn = True
         if self._jobs or self._waiting:
             self._status("Working")
 
@@ -563,6 +611,7 @@ class LiveAssistant(QObject):
     @Slot()
     def _reset_connection(self):
         self._voice_open = False
+        self._provider_activity = False
         self._pending_recycle = None
         self._pending_click = None
         self._pending_enter = None
@@ -600,7 +649,7 @@ class LiveAssistant(QObject):
             args = arguments(name, raw.get("args", {}), self._tavily)
             call = Call(identifier, name, args, Event(), time.monotonic() + 3.0)
             if args is None or len(self._waiting) + len(self._jobs) >= 6:
-                self._result(call, {"error": "invalid_or_excess_tool_call"})
+                self._result(call, {"error": "invalid_or_excess_tool_call", "do_not_retry": True})
             else:
                 self._waiting[identifier] = call
         self._advance()
@@ -615,7 +664,14 @@ class LiveAssistant(QObject):
                 self._result(job, {"error": "tool_timed_out", "do_not_retry": not TOOLS[job.name].background})
         foreground_busy = any(not TOOLS[job.name].background for job in self._jobs.values())
         for identifier, call in list(self._waiting.items()):
+            if self._waiting.get(identifier) is not call:
+                continue
             if len(self._jobs) >= 3 or foreground_busy and not TOOLS[call.name].background:
+                continue
+            request = call.name, tuple(sorted(call.args.items()))
+            if request in self._denied:
+                self._waiting.pop(identifier)
+                self._result(call, {"error": "already_rejected_in_this_turn", "do_not_retry": True})
                 continue
             allowed = not (self._muted or self._voice_open) and now - self._action_at < 35 and local_permission(
                 call.name, call.args, self._speech, prior_urls=self._pending_urls, prior_file=self._file)
@@ -624,10 +680,11 @@ class LiveAssistant(QObject):
             self._waiting.pop(identifier)
             if not allowed:
                 error = "voice_request_not_heard" if not self._speech or self._voice_open else "voice_request_did_not_match_tool"
-                self._result(call, {"error": error})
+                self._denied.add(request)
+                self._result(call, {"error": error, "do_not_retry": True})
                 continue
             if self._call_count >= 12:
-                self._result(call, {"error": "turn_tool_limit"})
+                self._result(call, {"error": "turn_tool_limit", "do_not_retry": True})
                 continue
             self._call_count += 1
             mutating = call.name in {"insert_text", "revise_text", "undo_edit", "open_app", "open_page",
@@ -636,9 +693,10 @@ class LiveAssistant(QObject):
                                      "look_at_screen", "system_volume", "system_brightness", "sticky_note",
                                      "clean_copied_link", "act_in_app", "confirm_click", "press_enter", "tab_action"}
             effect = ("edit" if call.name in {"insert_text", "revise_text", "undo_edit"} else
-                      call.name if call.name == "look_at_screen" else (call.name, tuple(sorted(call.args.items()))))
+                      call.name if call.name == "look_at_screen" else
+                      (call.name, call.args["operation"]) if call.name == "tab_action" else request)
             if mutating and effect in self._performed:
-                self._result(call, {"error": "already_attempted_in_this_turn"})
+                self._result(call, {"error": "already_attempted_in_this_turn", "do_not_retry": True})
                 continue
             if mutating:
                 self._performed.add(effect)
@@ -947,6 +1005,11 @@ class LiveAssistant(QObject):
 
     def _result(self, call, result):
         if self._active:
+            feedback = _TOOL_FEEDBACK.get(result.get("error"))
+            if feedback and self._bubble is not None:
+                self._feedback = feedback
+                self._feedback_timer.start()
+                self._bubble.show_status(feedback)
             response = {"id": call.id, "name": call.name, "response": result}
             self.send_response.emit(response)
 
@@ -974,6 +1037,7 @@ class LiveAssistant(QObject):
         self._pending_enter = None
         self._enter_until = 0.0
         self._device_refresh.stop()
+        self._feedback_timer.stop()
         self._dismiss_status.stop()
         if not self._active:
             if self._bubble:
@@ -989,6 +1053,8 @@ class LiveAssistant(QObject):
 
     @Slot(str)
     def _worker_finished(self, message):
+        self._feedback_timer.stop()
+        self._feedback = ""
         if self._active:
             self._device_refresh.stop()
             self._active = False

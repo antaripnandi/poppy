@@ -23,6 +23,8 @@ _INSTRUCTION = (
     "Use tools for current facts and actions. For multi-step requests, call each tool and wait for its verified result "
     "before dependent steps. Never claim an effect unless a tool verified it. An accepted request is not a verified effect. "
     "Use exact app names or short names the user spoke, and tool-returned identities for dependent actions. "
+    "If a tool returns do_not_retry, report the reason and wait for a new user request. Never retry the same rejected "
+    "call by rephrasing or by substituting a different action. "
     "When asked to look at the user's screen, call look_at_screen before answering. Use the active window by default. "
     "Pass target window or, for the explicitly requested entire display, target display. Use the returned image to answer. "
     "For questions about which app is focused, call where_now. For requests to read a document or list the controls "
