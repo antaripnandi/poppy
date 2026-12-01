@@ -5,8 +5,8 @@ import ctypes as ct
 import json
 import os
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QTimer, Qt, Signal
-from PySide6.QtGui import QGuiApplication, QImage
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QRect, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 
 from poppy.core.dictation_api import _provider_request, _result
@@ -198,6 +198,53 @@ def screen_snapshot(name):
     if bounds is not None and (image.width(), image.height()) != (bounds[2] - bounds[0], bounds[3] - bounds[1]):
         bounds = None
     return image, bounds
+
+
+def visible_window_snapshot(window, *, display=False, mask=QRect()):
+    """Capture the spoken request's still-active window or its explicitly chosen display."""
+    import win32api
+    from poppy.core.desktop_actions import foreground_window
+
+    if window is None or window[1] == os.getpid() or foreground_window() != window:
+        return QImage()
+    affinity = ct.c_uint32()
+    if ct.windll.user32.GetWindowDisplayAffinity(ct.c_void_p(window[0]), ct.byref(affinity)) and affinity.value:
+        return QImage()
+    device = win32api.GetMonitorInfo(win32api.MonitorFromWindow(window[0], 2))["Device"]
+    screen = next((item for item in QGuiApplication.screens() if item.name().casefold() == device.casefold()), None)
+    if screen is None:
+        return QImage()
+    if display:
+        image, _ = screen_snapshot(screen.name())
+        bounds = screen.geometry()
+        overlap = bounds.intersected(mask)
+        if not overlap.isEmpty() and not image.isNull():
+            # Qt window coordinates may be scaled differently from the captured pixels.
+            left = (overlap.x() - bounds.x()) * image.width() // bounds.width()
+            top = (overlap.y() - bounds.y()) * image.height() // bounds.height()
+            right = ((overlap.right() + 1 - bounds.x()) * image.width() + bounds.width() - 1) // bounds.width()
+            bottom = ((overlap.bottom() + 1 - bounds.y()) * image.height() + bounds.height() - 1) // bounds.height()
+            with QPainter(image) as painter:
+                painter.fillRect(left, top, right - left, bottom - top, QColor(0, 0, 0))
+    else:
+        image = screen.grabWindow(window[0]).toImage()
+        image.setDevicePixelRatio(1)
+    return image if foreground_window() == window else QImage()
+
+
+def live_jpeg(image):
+    if image.isNull():
+        return b""
+    for size, quality in ((1280, 82), (1280, 62), (960, 65), (640, 52)):
+        if max(image.width(), image.height()) > size:
+            image = image.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        data = QByteArray()
+        buffer = QBuffer(data)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        # Keep this frame and the next microphone packet below the Live send queue limit.
+        if image.save(buffer, "JPEG", quality) and len(data) <= 64 * 1024:
+            return bytes(data)
+    return b""
 
 
 def pointer_window(x, y):

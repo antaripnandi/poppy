@@ -345,6 +345,14 @@ class MediaManager(QObject):
         with self._lock:
             return self._selected_index
 
+    def current_track(self):
+        with self._lock:
+            if not 0 <= self._selected_index < len(self.sessions):
+                return None
+            track = self.sessions[self._selected_index]
+            return {"title": track.title, "artist": track.artist, "display_name": track.display_name,
+                    "is_playing": track.is_playing}
+
     def get_timeline(self) -> tuple[float, float, bool]:
         """Returns (current_position_seconds, total_duration_seconds, is_playing)."""
         with self._lock:
@@ -433,7 +441,7 @@ class MediaManager(QObject):
     def toggle_play_pause(self):
         self._dispatch_command("toggle")
 
-    def set_playing_checked(self, playing, source, cancel):
+    def control_playback(self, operation, source, cancel):
         """Apply a live assistant request to the selected media session only."""
         with self._lock:
             if not self._loop or not self._running or not 0 <= self._selected_index < len(self.sessions):
@@ -447,15 +455,35 @@ class MediaManager(QObject):
         async def change():
             if cancel.is_set():
                 return {"error": "cancelled"}
-            if playing is not None:
-                requested = await (session.try_play_async() if playing else session.try_pause_async())
-                if not requested:
+            if operation in {"next", "previous"}:
+                async def metadata():
+                    item = await session.try_get_media_properties_async()
+                    return (item.title, item.artist)
+
+                before = await metadata()
+                if cancel.is_set():
+                    return {"error": "cancelled"}
+                skip = session.try_skip_next_async if operation == "next" else session.try_skip_previous_async
+                if not await skip():
                     return {"error": "media_action_declined"}
+                for _ in range(8):
+                    if cancel.is_set():
+                        return {"error": "cancelled"}
+                    title, artist = await metadata()
+                    if title and (title, artist) != before:
+                        return {"verified": True, "title": title, "artist": artist}
+                    await asyncio.sleep(0.1)
+                return {"error": "media_action_unverified", "do_not_retry": True}
+            if operation in {"play", "pause"}:
+                action = session.try_play_async if operation == "play" else session.try_pause_async
+                if not await action():
+                    return {"error": "media_action_declined"}
+            expected = {"PLAYING"} if operation == "play" else {"PAUSED", "STOPPED"}
             for _ in range(8):
                 if cancel.is_set():
                     return {"error": "cancelled"}
                 state = session.get_playback_info().playback_status.name
-                if playing is None or state in ({"PLAYING"} if playing else {"PAUSED", "STOPPED"}):
+                if operation == "status" or state in expected:
                     return {"verified": True, "playing": state == "PLAYING"}
                 await asyncio.sleep(0.1)
             return {"error": "media_action_unverified"}

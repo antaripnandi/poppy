@@ -67,8 +67,12 @@ Try “What’s the weather in Siliguri?”, “Open Windows Terminal,” or “
 
 Try “Delete this sentence” with the cursor in a sentence, “Close Notepad,” or “Move the mouse left.” For a Discord draft, open a conversation and say “Write hi.” Name the exact file and one of your Windows personal folders to recycle it, such as “Delete notes.txt from Downloads.” Poppy asks you to say “Confirm recycle” before moving that file.
 
+Say “Look at my screen” to send Gemini one image of the active window. Say “Look at my entire display” to share the monitor that contains it. The pill shows when a view is shared. **Share screen area** lets you pick a smaller crop manually.
+
+Try “What windows are open?”, “What’s on my calendar today?”, “How much screen time today?”, or “What song is playing?”. For actions, try “Make a sticky note to bring my charger”, “Set Spotify volume to 30 percent”, “Lower brightness to 50 percent”, “Next track”, or “Reset my focus timer”. “Clean the copied link” removes tracking parameters on this PC and copies the cleaned URL. Per-app volume uses the Windows mixer for apps with an active audio session.
+
 Enable **Remember Live conversation** to restore recent completed exchanges after hanging up or restarting. Poppy stores up to 32 exchanges as encrypted text on this PC and sends them to Gemini when a new call starts. Right-click the Live pill and choose **Clear saved conversation** to erase the local transcript and end the current call.
 
 Add a [Tavily key](https://app.tavily.com/) under **Web research** for search and extraction with clickable sources. Windows encrypts the saved key. Without Tavily, Poppy requests Google Search grounding in the live session, subject to your Gemini project’s quota. Weather uses Open-Meteo and leaves the saved dashboard city alone.
 
-Poppy tries Windows echo cancellation on the default audio devices. Enable **Interrupt with headphones** when wearing headphones to use that mode. If Windows echo cancellation is unavailable, Poppy prompts you to wait until it finishes speaking. **Share screen area** sends one crop you choose. Tab listing and activation depend on what the browser exposes to Windows accessibility.
+Poppy tries Windows echo cancellation on the default audio devices. Enable **Interrupt with headphones** when wearing headphones to use that mode. If Windows echo cancellation is unavailable, Poppy prompts you to wait until it finishes speaking. Tab listing and activation depend on what the browser exposes to Windows accessibility.

@@ -160,3 +160,25 @@ def set_app_volume(output, identities, *, level=None, muted=None):
                 continue
     if remaining:
         raise OSError("Windows could not update every audio session for this app.")
+
+
+def apply_app_volume(name, operation, level, cancel):
+    """Use an exact live mixer entry, bound to its endpoint and session IDs."""
+    output, apps = read_app_volumes()
+    matches = [app for app in apps if app.name.casefold() == name.casefold()]
+    if len(matches) != 1:
+        return {"error": "ambiguous_app_audio" if matches else "no_app_audio_session"}
+    app = matches[0]
+    if cancel.is_set():
+        return {"error": "cancelled"}
+    if operation != "status":
+        set_app_volume(output, app.sessions, level=level if operation == "set" else None,
+                       muted=(operation == "mute") if operation in {"mute", "unmute"} else None)
+        current_output, current_apps = read_app_volumes()
+        current = next((item for item in current_apps if item.sessions == app.sessions), None)
+        if current_output != output or current is None:
+            return {"error": "app_audio_changed", "do_not_retry": True}
+        app = current
+    verified = operation == "status" or (not app.mixed and (
+        app.volume == level if operation == "set" else app.muted == (operation == "mute")))
+    return {"verified": verified, "app": app.name, "percent": app.volume, "muted": app.muted, "mixed": app.mixed}

@@ -1,6 +1,7 @@
 """Live conversation controls and locally authorized tool dispatch."""
 
 from dataclasses import dataclass
+from datetime import date
 import logging
 import os
 from threading import Event, Thread
@@ -8,12 +9,13 @@ import time
 from uuid import uuid4
 from pywintypes import error as WindowsError
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu
 
 from poppy.core import dictation_windows as native
 from poppy.core import live_desktop as desktop
+from poppy.core.app_mixer import apply_app_volume
 from poppy.core.desktop_actions import active_window_title, browser_tabs, foreground_window
 from poppy.core.live_conversation import LiveConversation
 from poppy.core.live_history import LiveHistory
@@ -21,8 +23,9 @@ from poppy.core.live_tools import (
     TOOLS, Research, arguments, declarations, find_file, local_permission, needs_opened_editor, public_url,
     request_failure, weather,
 )
-from poppy.core.screen_assistant import pointer_window, screen_snapshot, send_pointer_action
+from poppy.core.screen_assistant import live_jpeg, pointer_window, screen_snapshot, send_pointer_action, visible_window_snapshot
 from poppy.ui.cursor_bubble import CursorBubble
+from poppy.ui.extended_views import clean_clipboard_link
 from poppy.ui.screen_assistant import RegionPicker
 from poppy.ui.theme import set_widget_style
 
@@ -102,6 +105,7 @@ class LiveAssistant(QObject):
     mute_worker = Signal(bool)
     send_response = Signal(object)
     send_image = Signal(bytes)
+    send_image_response = Signal(bytes, object)
     send_audio_devices = Signal(bytes, object)
     worked = Signal(object, object, object)
 
@@ -114,10 +118,12 @@ class LiveAssistant(QObject):
         self._start_pending = None
         self._bubble = None
         self._picker = None
+        self._brightness_connected = False
         self._active = False
         self._history = None
         self._recorded_turn = False
         self._pending_recycle = None
+        self._last_scroll = None
         self._muted = False
         self._voice_open = False
         self._device_refresh = QTimer(self, interval=180, singleShot=True)
@@ -150,6 +156,7 @@ class LiveAssistant(QObject):
         self._history = LiveHistory() if config.get("live_remember", False) else None
         self._recorded_turn = False
         self._pending_recycle = None
+        self._last_scroll = None
         self._window = self._edit = self._file = None
         self._named_destination = False
         self._pending_urls = {}
@@ -189,6 +196,7 @@ class LiveAssistant(QObject):
         self.mute_worker.connect(worker.mute)
         self.send_response.connect(worker.respond)
         self.send_image.connect(worker.share_image)
+        self.send_image_response.connect(worker.respond_with_image)
         worker.status.connect(self._status)
         worker.audio_mode.connect(self._audio_mode)
         worker.search_limited.connect(self._search_limited)
@@ -282,19 +290,47 @@ class LiveAssistant(QObject):
         if image is None or image.isNull() or not image.rect().contains(area):
             self._status("Couldn’t capture the selected area")
         else:
-            crop = image.copy(area)
-            if max(crop.width(), crop.height()) > 1024:
-                crop = crop.scaled(1024, 1024, Qt.AspectRatioMode.KeepAspectRatio,
-                                   Qt.TransformationMode.SmoothTransformation)
-            encoded = QByteArray()
-            buffer = QBuffer(encoded)
-            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-            if crop.save(buffer, "JPEG", 78) and len(encoded) <= 256 * 1024:
-                self.send_image.emit(bytes(encoded))
+            encoded = live_jpeg(image.copy(area))
+            if encoded:
+                self.send_image.emit(encoded)
                 self._status("Area shared · Ask about it")
             else:
                 self._status("Couldn’t prepare the selected area")
         self._bubble.present()
+
+    def _look_at_screen(self, call):
+        if self._picker is not None or self._foreground is None:
+            self._result(call, {"error": "focus_a_window_first"})
+            return
+        session, window = self._thread, self._foreground
+        display = call.args["target"] == "display"
+        call.deadline = time.monotonic() + 2
+        self._jobs[call.id] = call
+        self._bubble.hide()
+
+        def capture():
+            if self._jobs.pop(call.id, None) is not call or not self._active or self._thread is not session:
+                return
+            if call.cancelled.is_set():
+                self._bubble.present()
+                self._advance()
+                return
+            try:
+                image = visible_window_snapshot(window, display=display, mask=self._notch.frameGeometry())
+                encoded = live_jpeg(image)
+            except (OSError, WindowsError):
+                encoded = b""
+            finally:
+                self._bubble.present()
+            if encoded:
+                response = {"id": call.id, "name": call.name, "response": {"view": call.args["target"], "shared": True}}
+                self.send_image_response.emit(encoded, response)
+            else:
+                self._status("View unavailable")
+                self._result(call, {"error": "window_changed_or_capture_unavailable"})
+            self._advance()
+
+        QTimer.singleShot(60, self, capture)
 
     @Slot()
     def _area_cancelled(self):
@@ -396,6 +432,7 @@ class LiveAssistant(QObject):
     def _reset_connection(self):
         self._voice_open = False
         self._pending_recycle = None
+        self._last_scroll = None
         self._interrupted()
         self._focus = self._foreground = self._window = None
 
@@ -459,9 +496,11 @@ class LiveAssistant(QObject):
             self._call_count += 1
             mutating = call.name in {"insert_text", "revise_text", "undo_edit", "open_app", "open_page",
                                      "switch_window", "open_file", "poppy_tab", "focus_timer", "switch_browser_tab",
-                                     "scroll_window", "media_playback", "close_window", "move_pointer", "confirm_recycle"}
-            effect = "edit" if call.name in {"insert_text", "revise_text", "undo_edit"} else (
-                call.name, tuple(sorted(call.args.items())))
+                                     "scroll_window", "media_playback", "close_window", "move_pointer", "confirm_recycle",
+                                     "look_at_screen", "system_volume", "system_brightness", "sticky_note",
+                                     "clean_copied_link"}
+            effect = ("edit" if call.name in {"insert_text", "revise_text", "undo_edit"} else
+                      call.name if call.name == "look_at_screen" else (call.name, tuple(sorted(call.args.items()))))
             if mutating and effect in self._performed:
                 self._result(call, {"error": "already_attempted_in_this_turn"})
                 continue
@@ -481,6 +520,48 @@ class LiveAssistant(QObject):
         name, args = call.name, call.args
         if name == "end_session":
             self.hang_up()
+            return
+        if name == "look_at_screen":
+            self._look_at_screen(call)
+            return
+        if name == "sticky_note":
+            note = self._notch._tear_off_sticky_note(args["text"])
+            self._result(call, {"verified": True, "saved": True} if note.save_note() else {"error": "note_not_saved"})
+            return
+        if name == "screen_time":
+            manager = self._notch.screentime
+            if args.get("app"):
+                app = args["app"]
+                if desktop.words(app) in {"vscode", "vs code"}:
+                    app = "Visual Studio Code"
+                matches = [(label, seconds) for label, seconds, _ in manager.get_top_apps(100)
+                           if desktop.mentioned(app, label)]
+                self._result(call, {"apps": [{"app": label, "seconds_today": seconds} for label, seconds in matches[:5]]})
+            else:
+                self._result(call, {"seconds_today": manager.get_today_seconds()})
+            return
+        if name == "calendar_today":
+            today = date.today().isoformat()
+            events = self._notch.tab_calendar.events.get(today, [])
+            self._result(call, {"date": today, "events": [item["title"][:180] for item in events[:20]
+                                                          if isinstance(item, dict) and isinstance(item.get("title"), str)]})
+            return
+        if name == "clean_copied_link":
+            clipboard = QGuiApplication.clipboard()
+            data = clipboard.mimeData()
+            original = data.text() if data and data.hasText() and not (data.hasImage() or data.hasUrls() or data.hasHtml()) else ""
+            cleaned = clean_clipboard_link(original) if original and len(original) <= 8192 else None
+            if cleaned and clipboard.text() == original:
+                clipboard.setText(cleaned)
+                self._result(call, {"verified": clipboard.text() == cleaned})
+            else:
+                self._result(call, {"error": "no_cleanable_text_link"})
+            return
+        if name == "current_track":
+            self._result(call, self._notch.media_manager.current_track() or {"error": "no_active_media"})
+            return
+        if name == "system_brightness":
+            self._set_brightness(call)
             return
         recycle_target = None
         if name == "prepare_recycle":
@@ -511,7 +592,14 @@ class LiveAssistant(QObject):
             x, y = win32api.GetCursorPos()
             target = pointer_window(x, y)
             direction = args["direction"]
+            if direction == "same":
+                previous = self._last_scroll
+                if not previous or previous[0] != target or time.monotonic() - previous[2] > 30:
+                    self._result(call, {"error": "ask_for_scroll_direction"})
+                    return
+                direction = previous[1]
             dispatched = bool(target and target[2] != os.getpid() and send_pointer_action(direction, x, y, target))
+            self._last_scroll = (target, direction, time.monotonic()) if dispatched else None
             self._result(call, {"scroll_dispatched": dispatched, "verified": False})
             return
         self._status("Searching" if name in {"search_web", "extract_page", "get_weather", "find_file"} else "Working")
@@ -548,6 +636,25 @@ class LiveAssistant(QObject):
 
         Thread(target=run, name=f"Poppy Live {name}", daemon=True).start()
 
+    def _set_brightness(self, call):
+        manager = self._notch.bright_ctrl
+        if not self._brightness_connected:
+            manager.brightness_applied.connect(self._brightness_measured, Qt.ConnectionType.QueuedConnection)
+            self._brightness_connected = True
+        self._status("Adjusting brightness")
+        call.deadline = time.monotonic() + 6
+        self._jobs[call.id] = call
+        manager.set_brightness(int(call.args["level"]), receipt=call)
+
+    @Slot(object, object)
+    def _brightness_measured(self, call, value):
+        if value == int(call.args["level"]):
+            result = {"verified": True, "percent": value}
+        else:
+            result = {"error": "brightness_unavailable" if value is None else "brightness_not_verified",
+                      "actual_percent": value}
+        self._complete(call, result, None)
+
     def _run_tool(self, call, foreground, focus, window, last_edit, file, research, urls, recycle_target):
         name, args, cancel = call.name, call.args, call.cancelled
         if cancel.is_set():
@@ -556,15 +663,35 @@ class LiveAssistant(QObject):
             return research.call(name, args, cancel, urls), None
         if name == "get_weather":
             return weather(args["city"], args.get("unit", "celsius"), cancel), None
+        if name == "system_volume":
+            operation = args["operation"]
+            if args.get("app"):
+                level = int(args["level"]) if operation == "set" else None
+                return apply_app_volume(args["app"], operation, level, cancel), None
+            audio = self._notch.audio_ctrl
+            if cancel.is_set():
+                return {"error": "cancelled"}, None
+            if operation == "set":
+                audio.set_volume(int(args["level"]))
+            elif operation in {"mute", "unmute"}:
+                audio.set_mute(operation == "mute")
+            result = audio.read_volume()
+            if result is None:
+                return {"error": "volume_unavailable"}, None
+            percent, muted = result
+            verified = (percent == int(args["level"]) if operation == "set"
+                        else muted == (operation == "mute") if operation in {"mute", "unmute"} else True)
+            return {"verified": verified, "percent": percent, "muted": muted}, None
+        if name == "list_windows":
+            return {"windows": [title[:140] for _, title in desktop.current_desktop_windows()[:25]]}, None
         if name == "media_playback":
-            operation = {"status": None, "play": True, "pause": False}[args["operation"]]
-            return self._notch.media_manager.set_playing_checked(operation, args.get("source"), cancel), None
+            return self._notch.media_manager.control_playback(args["operation"], args.get("source"), cancel), None
         if name == "open_app":
             return desktop.open_registered_app(args["app"], cancel)
         if name == "switch_window":
             return desktop.switch_window(args["title"], cancel)
         if name == "close_window":
-            return desktop.close_window(args["name"], cancel), None
+            return desktop.close_window(args["name"], cancel, foreground=foreground), None
         if name == "move_pointer":
             return desktop.move_pointer(args["direction"], cancel), None
         if name == "prepare_recycle":

@@ -30,15 +30,20 @@ TOOLS = {
         ("city", 100), ("unit?", 10)), True),
     "search_web": Tool("Search public pages for current information. Results include source links.", (
         ("query", 350), ("domain?", 120)), True),
+    "look_at_screen": Tool("Look once at the active window when explicitly asked to see the screen. Use target "
+                           "display only when the user asks for the whole monitor or screen.", (("target", 7),)),
+    "list_windows": Tool("List titles of open windows on the current Windows desktop when asked."),
     "extract_page": Tool("Read a previously returned public search result. Pass its exact URL.", (
         ("url", 1200), ("query?", 240)), True),
     "open_app": Tool("Launch or switch to a named Windows app. Pass the app name spoken by the user.", (("app", 90),)),
     "switch_window": Tool("Activate a unique existing window the user named.", (("title", 160),)),
-    "close_window": Tool("Close a unique named app or window normally, allowing its own save prompts.", (("name", 160),)),
+    "close_window": Tool("Close a unique named app or window normally, allowing its own save prompts. "
+                         "Use name active only if the user says close this or that window or app.", (("name", 160),)),
     "open_page": Tool("Open a public address stated by the user or a search result they asked to open.", (("url", 1200),)),
     "list_browser_tabs": Tool("Read open tab titles exposed by the current foreground browser. Ask first if ambiguous."),
     "switch_browser_tab": Tool("Select a unique existing tab in the foreground browser by its title.", (("title", 160),)),
-    "scroll_window": Tool("Scroll the window the user is pointing at up or down.", (("direction", 4),)),
+    "scroll_window": Tool("Scroll the window the user is pointing at. Direction is up, down, or same if the user "
+                          "asks to scroll more in the previous direction.", (("direction", 4),)),
     "move_pointer": Tool("Move the mouse cursor without clicking. Direction is left, right, up, down, or center.",
                          (("direction", 6),)),
     "find_file": Tool("Find a file in Downloads or Documents. Supply the spoken name or extension.", (
@@ -55,11 +60,22 @@ TOOLS = {
         ("expected", 1000), ("text", 4000))),
     "undo_edit": Tool("Reverse the last verified Poppy edit if the document has remained unchanged."),
     "poppy_tab": Tool("Show a tab inside Poppy.", (("tab", 32),)),
-    "focus_timer": Tool("Read or control Poppy's focus timer. Operation is status, start, pause, or resume.", (
+    "focus_timer": Tool("Read or control Poppy's focus timer. Operation is status, start, pause, resume, reset, or skip.", (
         ("operation", 10),)),
-    "media_playback": Tool("Play, pause, or check the media session currently selected in Poppy. "
-                           "Operation is status, play, or pause. Include the source name if the user named one.",
-                           (("operation", 6), ("source?", 64))),
+    "system_volume": Tool("Read, set, mute, or unmute Windows output volume. Include app if the user named an app, "
+                          "otherwise use the master volume. Operation is status, set, mute, or unmute. For set, "
+                          "give the exact percentage the user said as an integer string.",
+                          (("operation", 6), ("level?", 3), ("app?", 80))),
+    "system_brightness": Tool("Set Windows display brightness to the exact percentage the user says, as an integer string.",
+                              (("level", 3),)),
+    "sticky_note": Tool("Create a saved Poppy sticky note with the text requested by the user.", (("text", 4000),)),
+    "screen_time": Tool("Get today's Poppy screen time. Pass an app name if requested; otherwise return the total.",
+                        (("app?", 100),)),
+    "calendar_today": Tool("Read today's agenda from the local Poppy calendar when asked."),
+    "clean_copied_link": Tool("Remove tracking parameters from the link currently on the clipboard, then copy the result."),
+    "current_track": Tool("Read the current track and its playback status from the selected Windows media session."),
+    "media_playback": Tool("Control the media session selected in Poppy. Operation is status, play, pause, next, or "
+                           "previous. Include the source name if the user named one.", (("operation", 8), ("source?", 64))),
     "end_session": Tool("End this live voice session after the user asks to hang up."),
 }
 
@@ -69,7 +85,9 @@ def declarations(tavily):
         "name": name,
         "description": tool.description,
         "parameters": {"type": "OBJECT",
-                       "properties": {field.rstrip("?"): {"type": "STRING"} for field, _ in tool.fields},
+                       "properties": {field.rstrip("?"): {
+                           "type": "STRING", **({"enum": ["window", "display"]} if name == "look_at_screen" else {})
+                       } for field, _ in tool.fields},
                        "required": [field for field, _ in tool.fields if not field.endswith("?")]},
         **({"behavior": "NON_BLOCKING"} if tool.background else {}),
     } for name, tool in TOOLS.items() if tavily or name not in {"search_web", "extract_page"}]
@@ -122,6 +140,39 @@ def needs_opened_editor(speech):
                           speech, re.I | re.S))
 
 
+def screen_request(speech):
+    phrase = words(speech)
+    match = re.search(
+        r"^(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*"
+        r"(?:look at|see|read|describe|show me|check|inspect|what s on|what is on|"
+        r"what (?:can|do) you see on|what am i looking at on) "
+        r"(?:(?:my|the|this) )?(?:(whole|entire|full) )?(?:(screen|desktop|display|monitor)|"
+        r"(?:(?:active|current|foreground) )?window)\b(?! (?:resolution|size|settings|time|brightness)\b)", phrase)
+    return ("display" if match[1] and match[2] else "window") if match else None
+
+
+def spoken_level(value, speech, control):
+    if not value or not value.isascii() or not value.isdecimal() or not 0 <= int(value) <= 100:
+        return False
+    number = int(value)
+    small = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+             "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen")
+    tens = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+    if number == 100:
+        spelling = "one hundred|a hundred"
+    elif number < 20:
+        spelling = small[number]
+    else:
+        spelling = tens[number // 10] + (f"[ -]{small[number % 10]}" if number % 10 else "")
+    # Match an explicit absolute level. An app name or relative change must not change master volume.
+    return bool(re.search(
+        rf"^(?:(?:hey poppy|please|(?:can|could|would) you)[, ]+)*"
+        rf"(?:set|change|raise|lower|increase|decrease|turn) (?:up |down )?"
+        rf"(?:(?:my|the) )?(?:(?:system|master|output|screen|display) )?{control} "
+        rf"to (?:{number}|{spelling})\s*(?:%|percent|per cent)?(?:,? please)?[.!? ]*$",
+        speech.strip().casefold()))
+
+
 def local_permission(name, args, speech, *, prior_urls, prior_file):
     """Scope desktop effects to the actual current speech, never page or model text."""
     said = lambda phrases: any(mentioned(word, speech) for word in phrases)
@@ -131,6 +182,11 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return name in {"get_weather", "search_web", "extract_page"}
     if re.search(r"\b(?:do not|don't|dont|never|not asking you to)\b", speech.casefold()):
         return name in {"get_weather", "search_web", "extract_page"}
+    if name == "look_at_screen":
+        scope = screen_request(speech)
+        return bool(scope and (args["target"] == "window" or args["target"] == scope))
+    if name == "list_windows":
+        return said(("windows", "apps", "applications")) and said(("open", "running", "list", "show", "what", "which"))
     if name == "open_app":
         opening_clause = re.split(r"\b(?:and|then)\b", speech, maxsplit=1, flags=re.I)[0]
         if re.search(r"\b(?:tomorrow|later today|next week|in [\w -]+ (?:seconds?|minutes?|hours?)|at \d\d?:\d\d)\b",
@@ -144,6 +200,9 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return said(_OPEN) and mentioned(args["title"], speech)
     if name == "close_window":
         label = words(args["name"])
+        if label == "active":
+            return said(("close", "exit", "quit")) and said(("this window", "that window", "current window",
+                                                            "active window", "this app", "that app", "close it"))
         return said(("close", "exit", "quit", "band karo", "bondho koro", "बंद करो", "বন্ধ করো")) and said(
             (label, "note pad") if label == "notepad" else (label, "terminal") if label == "windows terminal" else (label,))
     if name == "list_browser_tabs":
@@ -153,6 +212,8 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
             args["title"], speech)
     if name == "scroll_window":
         direction = args["direction"]
+        if direction == "same":
+            return said(("scroll",)) and said(("more", "again", "same direction")) and not said(("up", "down"))
         return direction in {"up", "down"} and said(("scroll",)) and mentioned(direction, speech)
     if name == "move_pointer":
         direction = args["direction"]
@@ -185,11 +246,42 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
     if name == "undo_edit":
         return said(("undo", "revert", "take that back"))
     if name == "poppy_tab":
-        return said(_OPEN) and mentioned(args["tab"], speech)
+        return said((*_OPEN, "show", "go to", "take me to")) and mentioned(args["tab"], speech)
     if name == "focus_timer":
         operation = args["operation"]
-        return operation in {"status", "start", "pause", "resume"} and said(("timer", "focus")) and (
+        return operation in {"status", "start", "pause", "resume", "reset", "skip"} and said(("timer", "focus")) and (
             operation == "status" or mentioned(operation, speech))
+    if name == "system_volume":
+        operation = args["operation"]
+        app = words(args.get("app", ""))
+        if "app" in args and not app:
+            return False
+        control = (rf"{re.escape(app)}(?:'s|’s)? volume" if app else r"(?:volume|sound|audio)")
+        if operation == "set":
+            return spoken_level(args.get("level"), speech, control)
+        if operation in {"mute", "unmute"}:
+            target = (rf"{re.escape(app)}(?: s)?(?: volume| audio| sound)?" if app else
+                      r"(?:(?:system|master|output|computer) )?(?:volume|audio|sound)")
+            return bool(re.fullmatch(rf"(?:(?:poppy|please|(?:can|could|would) you) )*{operation} "
+                                     rf"(?:(?:my|the) )?{target}(?: please)?", words(speech)))
+        return operation == "status" and said(("volume", "sound", "system audio")) and (not app or mentioned(app, speech))
+    if name == "system_brightness":
+        return spoken_level(args.get("level"), speech, "brightness")
+    if name == "sticky_note":
+        return said(("note this", "make a note", "create a note", "new sticky note", "make a sticky note",
+                     "create a sticky note", "write a sticky note")) and bool(args["text"].strip())
+    if name == "screen_time":
+        app = args.get("app")
+        return ((said(("screen time",)) or (app and said(("how long", "time spent")) and said(("today",))))
+                and not said(("yesterday", "last week", "last month")) and (not app or mentioned(app, speech)))
+    if name == "calendar_today":
+        return said(("today",)) and said(("calendar", "agenda", "events", "schedule"))
+    if name == "clean_copied_link":
+        return bool(re.fullmatch(r"(?:(?:please|(?:can|could|would) you) )*(?:clean (?:up )?the (?:copied|clipboard) link|"
+                                 r"remove tracking (?:parameters )?from the (?:copied|clipboard) link)(?: please)?",
+                                 words(speech)))
+    if name == "current_track":
+        return bool(re.search(r"\b(?:what|which|tell me|name)\b", words(speech))) and said(("playing", "song", "track"))
     if name == "media_playback":
         operation = args["operation"]
         source = args.get("source")
@@ -197,6 +289,12 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
             return False
         if not source and said(("spotify", "youtube", "netflix", "apple music")):
             return False
+        if operation in {"next", "previous"}:
+            source_phrase = rf"(?: on {re.escape(words(source))})?" if source else ""
+            return bool(re.fullmatch(
+                rf"(?:(?:please|(?:can|could|would) you) )*(?:(?:skip|go) to |play )?(?:the )?"
+                rf"{operation} (?:song|track){source_phrase}(?: please)?",
+                words(speech)))
         return (operation in {"status", "play", "pause"} and (source or said(("music", "media", "video", "playback")))
                 and (operation == "status" or mentioned(operation, speech)))
     if name == "end_session":

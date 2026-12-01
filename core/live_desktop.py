@@ -35,8 +35,7 @@ _APP_EXES = {"windows terminal": {"windowsterminal", "wt"}, "notepad": {"notepad
              "dia": {"dia"}, "spotify": {"spotify"}}
 
 
-def _app_window(label):
-    candidates = _app_windows(label)
+def _app_window(candidates):
     active = foreground_window()
     for window, title in candidates:
         if window == active:
@@ -81,7 +80,8 @@ def open_registered_app(name, cancel):
                       if words(item["name"]) == label and item["cmd"] != "lock"), None)
     if entry is None:
         return {"error": "app_not_found", "app": name}, None
-    existing = _app_window(label)
+    candidates = _app_windows(label)
+    existing = _app_window(candidates)
     if cancel.is_set():
         return {"error": "cancelled"}, None
     if existing:
@@ -89,11 +89,13 @@ def open_registered_app(name, cancel):
         if _activate(window):
             return {"verified": True, "focused": True, "app": entry["name"]}, window
         return {"error": "focus_not_verified", "app_open": True, "app": entry["name"]}, None
+    if candidates:
+        return {"error": "ambiguous_window", "windows": [title[:120] for _, title in candidates[:5]]}, None
     launch_app(entry["cmd"])
     for _ in range(28):
         if cancel.wait(0.12):
             return {"error": "cancelled"}, None
-        opened = _app_window(label)
+        opened = _app_window(_app_windows(label))
         if opened:
             window, _ = opened
             focused = foreground_window() == window
@@ -108,7 +110,8 @@ def switch_window(title, cancel):
     if not matches:
         matches = [(hwnd, label) for hwnd, label in windows if mentioned(key, label)]
     if len(matches) != 1:
-        return {"error": "ambiguous_window" if matches else "window_not_found"}, None
+        return ({"error": "ambiguous_window", "windows": [label[:120] for _, label in matches[:5]]}
+                if matches else {"error": "window_not_found"}), None
     hwnd, label = matches[0]
     window = hwnd, win32process.GetWindowThreadProcessId(hwnd)[1]
     if cancel.is_set() or not _activate(window):
@@ -116,19 +119,25 @@ def switch_window(title, cancel):
     return {"verified": True, "title": label[:160]}, window
 
 
-def close_window(name, cancel):
+def close_window(name, cancel, *, foreground=None):
     """Request a normal window close so the app can handle unsaved work."""
-    matches = _app_windows(name)
-    if not matches:
+    active = words(name) == "active"
+    if active:
+        if foreground is None or foreground_window() != foreground:
+            return {"error": "window_changed"}
+        matches = [(foreground, win32gui.GetWindowText(foreground[0]))]
+    else:
+        matches = _app_windows(name)
+    if not matches and not active:
         matches = [((hwnd, win32process.GetWindowThreadProcessId(hwnd)[1]), title)
                    for hwnd, title in current_desktop_windows() if words(title) == words(name)]
     if len(matches) != 1:
         return {"error": "ambiguous_window", "windows": [title[:120] for _, title in matches[:5]]} if matches else {
             "error": "window_not_found"}
     (hwnd, pid), title = matches[0]
-    if (cancel.is_set() or not win32gui.IsWindow(hwnd)
+    if (cancel.is_set() or pid == os.getpid() or not win32gui.IsWindow(hwnd)
             or win32process.GetWindowThreadProcessId(hwnd)[1] != pid
-            or win32gui.GetWindowText(hwnd) != title):
+            or win32gui.GetWindowText(hwnd) != title or (active and foreground_window() != foreground)):
         return {"error": "window_changed"}
     win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
     for _ in range(25):
@@ -374,7 +383,7 @@ def _replace_accessible(editor, start, end, text, before, cancel):
     if not current or not _same_document(current, editor) or current.selection != (start, end) or cancel.is_set():
         return False
     if text:
-        return type_in_field(text, editor.target)
+        return type_in_field(text, editor.target, limit=4000)
     if start == end or native.modifiers_down():
         return False
     keys = (native._Input * 2)(*(native._Input(
@@ -413,10 +422,12 @@ def write_editor(kind, text, expected, focus_at_speech, authorized_window, last,
     hwnd = editor.target[1]
     accessible = len(editor.target) == 3
     multiline = not accessible and bool(win32gui.GetWindowLong(hwnd, -16) & win32con.ES_MULTILINE)
-    if not _edit_content(text, multiline) or (accessible and len(text) > 500):
+    if not _edit_content(text, multiline):
         return {"error": "unsupported_text_or_editor_format"}, None
     before = _slice_text(editor.text, start, end)
     left, right = _slice_text(editor.text, 0, start), _slice_text(editor.text, end, _units(editor.text))
+    if accessible and (_units(left + text + right) > live_accessibility.MAX_EDITOR_TEXT or len(text) > 4000):
+        return {"error": "editor_text_too_long_to_verify"}, None
     if cancel.is_set() or _focused_editor() != editor:
         return {"error": "editor_changed"}, None
     if accessible:

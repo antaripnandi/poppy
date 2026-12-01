@@ -86,9 +86,9 @@ def active_window_title(window):
     return win32gui.GetWindowText(hwnd).strip()[:180]
 
 
-def type_in_field(text, expected=None):
+def type_in_field(text, expected=None, *, limit=500):
     """Type printable Unicode into the selected editable field, without a submit key."""
-    if not text or len(text) > 500 or not all(char.isprintable() for char in text):
+    if not text or len(text) > limit or not all(char.isprintable() for char in text):
         return False
     focused = focused_target()
     if focused is None or (expected is not None and focused[0] != expected):

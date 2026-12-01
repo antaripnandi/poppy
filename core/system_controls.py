@@ -233,6 +233,7 @@ class SystemBrightnessController(QObject):
     """Coalesce WMI reads and writes off the Qt event thread."""
 
     brightness_changed = Signal(object)
+    brightness_applied = Signal(object, object)
 
     def __init__(self):
         super().__init__()
@@ -248,10 +249,10 @@ class SystemBrightnessController(QObject):
                 self._read_pending = True
                 self._start_worker()
 
-    def set_brightness(self, level):
+    def set_brightness(self, level, *, receipt=None):
         with self._lock:
             if not self._closed:
-                self._target_brightness = max(0, min(100, int(level)))
+                self._target_brightness = (max(0, min(100, int(level))), receipt)
                 self._start_worker()
 
     def _start_worker(self):
@@ -281,10 +282,11 @@ class SystemBrightnessController(QObject):
                 try:
                     if wmi is not None:
                         if target is not None:
+                            level, _ = target
                             for monitor in wmi.InstancesOf("WmiMonitorBrightnessMethods"):
                                 params = monitor.Methods_("WmiSetBrightness").InParameters.SpawnInstance_()
                                 params.Properties_.Item("Timeout").Value = 1
-                                params.Properties_.Item("Brightness").Value = target
+                                params.Properties_.Item("Brightness").Value = level
                                 monitor.ExecMethod_("WmiSetBrightness", params)
                         value = next((int(m.CurrentBrightness) for m in wmi.InstancesOf("WmiMonitorBrightness")), None)
                 except Exception:
@@ -292,9 +294,12 @@ class SystemBrightnessController(QObject):
                 with self._lock:
                     pending = self._target_brightness is not None
                     closed = self._closed
-                if not (pending or closed):
+                if not closed:
                     try:
-                        self.brightness_changed.emit(value)
+                        if not pending:
+                            self.brightness_changed.emit(value)
+                        if target is not None and target[1] is not None:
+                            self.brightness_applied.emit(target[1], None if pending else value)
                     except RuntimeError:
                         return
                 if target is not None:

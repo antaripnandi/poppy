@@ -1,16 +1,22 @@
+import base64
 import ctypes
 from threading import Event
 import time
 from types import SimpleNamespace
 
+import pytest
 from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QPushButton, QWidget
 from shiboken6 import isValid
 
 from poppy.core import live_conversation as live
 from poppy.core import live_desktop as desktop
 from poppy.core import live_tools as tools
+from poppy.core.app_mixer import AppVolume
+from poppy.core import app_mixer
 from poppy.core.live_history import LiveHistory
+from poppy.ui import live_assistant
 from poppy.ui.live_assistant import Call, LiveAssistant, LiveBubble
 
 
@@ -24,6 +30,7 @@ def test_live_setup_keeps_speech_and_background_tools_in_the_same_session():
     specs = {tool["name"]: tool for tool in setup["tools"][0]["functionDeclarations"]}
     assert specs["search_web"]["behavior"] == "NON_BLOCKING"
     assert "behavior" not in specs["insert_text"]
+    assert specs["look_at_screen"]["parameters"]["properties"]["target"]["enum"] == ["window", "display"]
 
 
 def test_history_is_encrypted_and_seeded_before_mic_on_a_new_session(audit_app, monkeypatch):
@@ -200,6 +207,60 @@ def test_named_tools_require_matching_live_requests_and_confirm_recycling():
                                       "Delete the file from Downloads", **options)
 
 
+def test_screen_and_audio_scope_match_the_spoken_request():
+    options = {"prior_urls": set(), "prior_file": None}
+
+    def allowed(tool, speech, **args):
+        return tools.local_permission(tool, args, speech, **options)
+
+    assert allowed("look_at_screen", "Can you see my screen?", target="window")
+    assert allowed("look_at_screen", "Look at my entire display", target="display")
+    assert not allowed("look_at_screen", "Look at my screen", target="display")
+    assert not allowed("look_at_screen", "Look at my entire active window", target="display")
+    assert not allowed("look_at_screen", "What size is my screen?", target="window")
+    assert not allowed("look_at_screen", "Type 'look at my screen'", target="window")
+    assert not allowed("look_at_screen", "Look at my screen time", target="window")
+    assert allowed("system_volume", "Set the master volume to thirty-five percent.", operation="set", level="35")
+    assert allowed("system_volume", "Mute Chrome.", operation="mute", app="Chrome")
+    assert allowed("system_volume", "Set Spotify volume to 27 percent.", operation="set", level="27", app="Spotify")
+    assert not allowed("system_volume", "Mute Chrome.", operation="mute")
+    assert not allowed("system_volume", "Set Spotify volume to 27 percent.", operation="set", level="27")
+    assert not allowed("system_volume", "Lower the volume by 10%.", operation="set", level="10")
+    assert not allowed("system_volume", "Set the volume to 1.5%.", operation="set", level="1")
+    assert not allowed("system_volume", "Set the volume to 25%.", operation="set", level="100")
+    assert allowed("system_brightness", "Lower screen brightness to fifty percent.", level="50")
+    assert allowed("media_playback", "Next track on Spotify", operation="next", source="Spotify")
+    assert not allowed("media_playback", "What is the next track?", operation="next")
+    assert allowed("scroll_window", "Scroll a bit more", direction="same")
+    assert not allowed("scroll_window", "Scroll up again", direction="same")
+
+
+def test_application_audio_binds_existing_sessions_to_a_single_output(monkeypatch):
+    music = AppVolume("Spotify", "", ("music-a", "music-b"), 100, False, False)
+    browser = AppVolume("Chrome", "", ("browser",), 50, False, False)
+    after = AppVolume("Spotify", "", music.sessions, 30, False, False)
+    snapshots = iter([("speakers", [music, browser]), ("speakers", [after, browser])])
+    monkeypatch.setattr(app_mixer, "read_app_volumes", lambda: next(snapshots))
+    output = []
+    monkeypatch.setattr(app_mixer, "set_app_volume", lambda endpoint, sessions, **kwargs:
+                        output.append((endpoint, sessions, kwargs)))
+    result = app_mixer.apply_app_volume("Spotify", "set", 30, Event())
+    assert output == [("speakers", music.sessions, {"level": 30, "muted": None})]
+    assert result["verified"] and result["percent"] == 30
+    monkeypatch.setattr(app_mixer, "read_app_volumes", lambda: ("speakers", [music, music]))
+    assert app_mixer.apply_app_volume("Spotify", "mute", None, Event()) == {"error": "ambiguous_app_audio"}
+
+
+def test_unfocused_duplicate_app_returns_window_choices(monkeypatch):
+    monkeypatch.setattr(desktop, "shell_app", lambda _: {"name": "Notepad", "cmd": "notepad"})
+    monkeypatch.setattr(desktop, "foreground_window", lambda: (7, 9))
+    monkeypatch.setattr(desktop, "_app_windows", lambda _: [((1, 2), "Draft 1"), ((3, 4), "Draft 2")])
+    monkeypatch.setattr(desktop, "launch_app", lambda _: pytest.fail("must not launch a duplicate"))
+    result, window = desktop.open_registered_app("Notepad", Event())
+    assert result == {"error": "ambiguous_window", "windows": ["Draft 1", "Draft 2"]} and window is None
+    assert desktop.close_window("active", Event(), foreground=(1, 2)) == {"error": "window_changed"}
+
+
 def test_recycle_preparation_binds_an_exact_regular_file(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop, "personal_folder", lambda _: tmp_path)
     path = tmp_path / "dummy.txt"
@@ -236,8 +297,9 @@ def test_discord_write_targets_the_composer_and_verifies_the_draft(monkeypatch):
         state[0] = desktop.Editor(composer, window, "Discord", "", (0, 0))
         return True
 
-    def write(text, expected):
+    def write(text, expected, *, limit):
         assert expected == composer
+        assert len(text) <= limit
         typed.append(text)
         state[0] = desktop.Editor(composer, window, "Discord", text, (len(text), len(text)))
         return True
@@ -246,6 +308,10 @@ def test_discord_write_targets_the_composer_and_verifies_the_draft(monkeypatch):
     monkeypatch.setattr(desktop, "type_in_field", write)
     result, last = desktop.write_editor("insert_text", "hi", None, composer[:2], None, None, Event())
     assert typed == ["hi"] and result["verified"] and last.document.target == composer
+    draft = "Longer draft. " * 50
+    state[0] = desktop.Editor(composer, window, "Discord", "", (0, 0))
+    result, _ = desktop.write_editor("insert_text", draft, None, composer[:2], None, None, Event())
+    assert result["verified"] and typed[-1] == draft
 
 
 def test_insert_and_multiple_precise_edits_keep_the_document_span(monkeypatch):
@@ -295,6 +361,43 @@ def _controller():
     controller._call_count = 0
     controller._file = controller._focus = controller._foreground = controller._window = controller._edit = None
     return parent, controller
+
+
+def test_screen_tool_captures_once_and_attaches_image_to_its_response(audit_app, monkeypatch):
+    parent, controller = _controller()
+    controller._foreground = (10, 20)
+    controller._caption("You", "Look at my screen")
+    image = QImage(640, 320, QImage.Format.Format_RGB32)
+    image.fill(0xFF102040)
+    captured = []
+    monkeypatch.setattr(live_assistant, "visible_window_snapshot",
+                        lambda window, **kwargs: captured.append((window, kwargs["display"])) or image)
+    worker = live.LiveConversation("test", [])
+    worker._ready = True
+    sent = []
+    monkeypatch.setattr(worker, "_send", sent.append)
+    controller.send_image_response.connect(worker.respond_with_image)
+    call = {"id": "photo", "name": "look_at_screen", "args": {"target": "window"}}
+    controller._calls([call, {**call, "id": "duplicate"}])
+    event_loop = QEventLoop()
+    QTimer.singleShot(150, event_loop, event_loop.quit)
+    event_loop.exec()
+    assert captured == [((10, 20), False)]
+    [message] = sent
+    [response] = message["toolResponse"]["functionResponses"]
+    payload = response["parts"][0]["inlineData"]
+    assert response["id"] == "photo" and response["response"]["image"] == {"$ref": payload["displayName"]}
+    assert QImage.fromData(base64.b64decode(payload["data"])).size() == image.size()
+
+    controller._new_turn = True
+    controller._caption("You", "Look at my screen")
+    controller._calls([{**call, "id": "cancelled"}])
+    controller._cancel_ids(["cancelled"])
+    QTimer.singleShot(150, event_loop, event_loop.quit)
+    event_loop.exec()
+    assert len(captured) == len(sent) == 1
+    controller.hang_up()
+    parent.close()
 
 
 def test_model_call_waits_for_input_transcript_and_is_dispatched_once(audit_app, monkeypatch):

@@ -15,7 +15,7 @@ from poppy.core.system_features import _windows_com_interface
 
 _TEXT_PATTERN = GUID.from_buffer_copy(UUID("32eba289-3583-42c9-9c59-3b6d9a1e9b6a").bytes_le)
 _VALUE_PATTERN = GUID.from_buffer_copy(UUID("a94cd8b1-0844-4cd6-9d2d-640537ab39e9").bytes_le)
-_MAX_LENGTH = 8192
+MAX_EDITOR_TEXT = 8192
 
 
 def _string(obj, slot):
@@ -24,7 +24,7 @@ def _string(obj, slot):
     try:
         if native._uia_method(obj, slot, ct.POINTER(ct.c_void_p))(obj, ct.byref(value)) < 0:
             return None
-        return ct.wstring_at(value, min(_MAX_LENGTH + 1, api.SysStringLen(value))) if value else ""
+        return ct.wstring_at(value, min(MAX_EDITOR_TEXT + 1, api.SysStringLen(value))) if value else ""
     finally:
         if value:
             api.SysFreeString(value)
@@ -36,19 +36,19 @@ def _read_selection(element):
         if pattern:
             with native._uia_object(pattern, 7) as document, native._uia_object(pattern, 5) as ranges:
                 if document and ranges:
-                    whole = native._range_text(document, _MAX_LENGTH + 1)
+                    whole = native._range_text(document, MAX_EDITOR_TEXT + 1)
                     count = ct.c_int()
-                    if whole is None or len(whole) > _MAX_LENGTH or native._uia_method(
+                    if whole is None or len(whole) > MAX_EDITOR_TEXT or native._uia_method(
                             ranges, 3, ct.POINTER(ct.c_int))(ranges, ct.byref(count)) < 0 or count.value != 1:
                         return None
                     with native._uia_object(ranges, 4, (ct.c_int, 0)) as selection:
                         if not selection:
                             return None
-                        selected = native._range_text(selection, _MAX_LENGTH + 1)
+                        selected = native._range_text(selection, MAX_EDITOR_TEXT + 1)
                         move_end = native._uia_method(document, 15, ct.c_int, ct.c_void_p, ct.c_int)
                         if selected is None or move_end(document, 1, selection, 0) < 0:
                             return None
-                        prefix = native._range_text(document, _MAX_LENGTH + 1)
+                        prefix = native._range_text(document, MAX_EDITOR_TEXT + 1)
                         if prefix is not None and whole.startswith(prefix + selected):
                             length = lambda text: len(text.encode("utf-16-le")) // 2
                             return whole, (length(prefix), length(prefix + selected))
@@ -64,7 +64,7 @@ def _read(element):
                             (ct.POINTER(GUID), ct.byref(_VALUE_PATTERN))) as value:
         text = _string(value, 4) if value else None
         # An empty value establishes the only possible insertion point.
-        return (text, None if text else (0, 0)) if text is not None and len(text) <= _MAX_LENGTH else None
+        return (text, None if text else (0, 0)) if text is not None and len(text) <= MAX_EDITOR_TEXT else None
 
 
 def read_editor(target):

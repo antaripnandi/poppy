@@ -6,7 +6,9 @@ from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget
 import pytest
+import win32api
 
+from poppy.core import desktop_actions, screen_assistant as capture
 from poppy.core.screen_assistant import parse_answer, parse_proposal, question_payload
 from poppy.ui import cursor_bubble, screen_assistant
 from poppy.ui.cursor_bubble import bubble_position
@@ -36,6 +38,35 @@ def test_question_payload_contains_only_question_and_chosen_pixels():
     assert len(parts) == 2
     assert "tools" not in payload
     assert QImage.fromData(base64.b64decode(parts[1]["inlineData"]["data"])) == region
+
+
+def test_live_window_capture_checks_focus_and_masks_display_at_pixel_scale(monkeypatch):
+    target = (123, 456)
+    frame = _frame()
+    active = [target]
+    grabbed = []
+
+    def grab(hwnd):
+        grabbed.append(hwnd)
+        return SimpleNamespace(toImage=frame.copy)
+
+    screen = SimpleNamespace(name=lambda: "DISPLAY2", geometry=lambda: QRect(-100, 0, 100, 60), grabWindow=grab)
+    monkeypatch.setattr(desktop_actions, "foreground_window", lambda: active[0])
+    monkeypatch.setattr(capture.QGuiApplication, "screens", lambda: [screen])
+    monkeypatch.setattr(win32api, "MonitorFromWindow", lambda hwnd, _: hwnd)
+    monkeypatch.setattr(win32api, "GetMonitorInfo", lambda _: {"Device": "display2"})
+    # Use the same mock device name as the Qt display lookup.
+    monkeypatch.setattr(capture, "screen_snapshot", lambda name: (screen.grabWindow(0).toImage(), None))
+
+    assert capture.visible_window_snapshot(target) == frame
+    masked = capture.visible_window_snapshot(target, display=True, mask=QRect(-90, 5, 20, 15))
+    assert masked.pixelColor(19, 10) == frame.pixelColor(19, 10)
+    assert masked.pixelColor(20, 10) == QColor("black")
+    assert masked.pixelColor(59, 39) == QColor("black")
+    assert masked.pixelColor(60, 40) == frame.pixelColor(60, 40)
+    active[0] = (321, 654)
+    assert capture.visible_window_snapshot(target).isNull()
+    assert grabbed == [123, 0]
 
 
 @pytest.fixture
