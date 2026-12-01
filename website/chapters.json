@@ -1,0 +1,56 @@
+{
+  "screen": {
+    "width": 1908,
+    "height": 1079
+  },
+  "frame": {
+    "width": 1280,
+    "height": 724
+  },
+  "panelWidth": 780,
+  "tabs": {
+    "home": [
+      44,
+      45
+    ],
+    "music": [
+      96,
+      48
+    ],
+    "calendar": [
+      156,
+      64
+    ],
+    "clipboard": [
+      225,
+      68
+    ],
+    "docs": [
+      283,
+      43
+    ],
+    "desktops": [
+      340,
+      64
+    ],
+    "shelf": [
+      447,
+      43
+    ],
+    "notes": [
+      496,
+      47
+    ]
+  },
+  "chapters": [
+    {"id": "home", "name": "Home", "detail": "Open quick controls, turn down Spotify on its own, and see your screen time.", "seconds": 6.5},
+    {"id": "music", "name": "Music", "detail": "Follow the lyrics as the track moves through the player.", "seconds": 6.4},
+    {"id": "voice", "name": "Voice typing", "detail": "Click Stop to copy the Roman Hindi and English dictation, then paste it into a draft.", "seconds": 7.8},
+    {"id": "shelf", "name": "Shelf", "detail": "Keep files close and pin an image where you can see it.", "seconds": 4.0},
+    {"id": "notes", "name": "Notes", "detail": "Pop out a floating copy while your original note stays in the editor.", "seconds": 4.0},
+    {"id": "calendar", "name": "Calendar", "detail": "See your agenda and reminders alongside the calendar.", "seconds": 3.0},
+    {"id": "clipboard", "name": "Clipboard", "detail": "Find recent snippets and screenshots.", "seconds": 3.0},
+    {"id": "docs", "name": "Docs", "detail": "Find and open recent documents from the notch.", "seconds": 2.6},
+    {"id": "desktops", "name": "Desktops", "detail": "Get back to an open window or switch workspaces.", "seconds": 4.2}
+  ]
+}

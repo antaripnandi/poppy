@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Introducing Poppy — Your Windows desktop notch</title>
+  <meta name="description" content="Poppy is an open-source desktop notch for Windows. See how music, voice typing, notes, and everyday tools fit at the top of your screen.">
+  <meta name="theme-color" content="#0c0e12">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Introducing Poppy">
+  <meta property="og:description" content="Music, voice typing, and everyday tools in a notch at the top of your Windows desktop.">
+  <!-- social-preview -->
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="./assets/poppy.png">
+  <link rel="stylesheet" href="./styles.css">
+  <script>
+    const root = document.documentElement;
+    if (performance.getEntriesByType("navigation")[0]?.type === "reload") {
+      history.scrollRestoration = "manual";
+      if (location.hash) history.replaceState(history.state, "", location.pathname + location.search);
+      window.addEventListener("load", () => requestAnimationFrame(() => {
+        window.scrollTo({ top: 0, behavior: "instant" });
+        history.scrollRestoration = "auto";
+      }), { once: true });
+    }
+    root.classList.add("reveal-ready");
+    setTimeout(() => {
+      if (!root.hasAttribute("data-reveal-mounted")) root.classList.remove("reveal-ready");
+    }, 2600);
+  </script>
+  <script type="module" src="./main.js"></script>
+</head>
+<body id="top">
+  <div class="site-chrome" aria-hidden="true">
+    <video class="chrome-flow" src="./assets/liquid-chrome-flow.mp4" preload="none" muted loop playsinline></video>
+    <canvas class="intro-chrome"></canvas>
+  </div>
+  <a class="skip-link" href="#tour">Skip to walkthrough</a>
+  <main>
+    <section class="intro" aria-labelledby="intro-title">
+      <img class="intro-mark" src="./assets/poppy.png" width="42" height="42" alt="" data-intro-step>
+      <div class="intro-heading">
+        <h1 id="intro-title"><span>Introducing</span> <em>Poppy</em></h1>
+        <canvas class="intro-particles" aria-hidden="true"></canvas>
+      </div>
+      <p data-intro-step>A notch for Windows that brings music, voice typing, and your everyday tools within reach.</p>
+      <a class="download" data-intro-step href="__INSTALLER_URL__">__INSTALLER_LABEL__</a>
+    </section>
+    <section class="tour" id="tour" aria-label="Poppy walkthrough">
+      <div class="tour-stage">
+        <figure class="tour-screen" data-reveal>
+          <video id="walkthrough" src="./assets/poppy-walkthrough-draft.mp4" poster="./poppy-preview.webp"
+            width="1280" height="724" preload="metadata" muted loop playsinline controls
+            aria-label="Silent walkthrough of Poppy">
+            <a href="./assets/poppy-walkthrough-draft.mp4">Open the silent walkthrough video</a>
+          </video>
+          <button class="video-surface" type="button" aria-label="Play walkthrough" data-cue="Play walkthrough" hidden></button>
+          <div class="video-hotspots" hidden></div>
+        </figure>
+        <div class="tour-controls" data-reveal hidden>
+          <div class="wheel">
+            <div class="wheel-inner">
+              <nav class="chapters" aria-label="Walkthrough chapters"></nav>
+              <span class="wheel-marker" aria-hidden="true"></span>
+              <input class="scrubber" type="range" min="0" max="39" step="0.05" value="0" aria-label="Walkthrough position">
+            </div>
+          </div>
+          <div class="chapter-description">
+            <h2 id="chapter-name">Home</h2>
+            <p id="chapter-detail">Open the notch for playback, device status, and quick controls.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="features" id="features" aria-labelledby="features-title">
+      <h2 id="features-title" data-reveal data-scramble>Small tools, close at hand.</h2>
+      <div class="feature-grid">
+        <a data-reveal class="feature-card feature-voice" href="#voice" aria-labelledby="feature-voice-title">
+          <div class="feature-content">
+            <div class="feature-visual"><img src="./assets/app-voice-caption.webp" width="292" height="92" loading="lazy" alt="Poppy’s voice pill showing the Roman Hindi caption kal subah nau baje milte hain."></div>
+            <div class="feature-caption"><h3 id="feature-voice-title" data-scramble>Say it in Roman Hindi</h3><p>Dictate in English or Hindi and keep Hindi in Roman letters.</p></div>
+          </div>
+        </a>
+        <a data-reveal class="feature-card feature-music" href="#music" aria-labelledby="feature-music-title">
+          <div class="feature-content">
+            <div class="feature-visual">
+              <img src="./assets/app-music-lyrics.webp" width="780" height="506" loading="lazy"
+                alt="Poppy’s Music tab with Morning Blue playing on the left and the current lyric highlighted on the right">
+            </div>
+            <div class="feature-caption"><h3 id="feature-music-title" data-scramble>Catch that lyric</h3><p>Keep playback controls and lyrics at the top of your screen.</p></div>
+          </div>
+        </a>
+        <a data-reveal class="feature-card feature-notes" href="#notes" aria-labelledby="feature-notes-title">
+          <div class="feature-content">
+            <div class="feature-visual"><img src="./assets/app-pinned-note.webp" width="320" height="280" loading="lazy" alt="A Poppy sticky note floating on the desktop"></div>
+            <div class="feature-caption"><h3 id="feature-notes-title" data-scramble>Leave yourself a note</h3><p>Keep a copy of your notes visible while you work.</p></div>
+          </div>
+        </a>
+        <a data-reveal class="feature-card feature-shelf" href="#shelf" aria-labelledby="feature-shelf-title">
+          <div class="feature-content">
+            <div class="feature-visual"><img src="./assets/app-shelf.webp" width="780" height="506" loading="lazy"
+              alt="Poppy’s Shelf tab with four files and actions to pin, open, or copy them"></div>
+            <div class="feature-caption"><h3 id="feature-shelf-title" data-scramble>Keep a screenshot in sight</h3><p>Drop files here for later or pin an image on your desktop.</p></div>
+          </div>
+        </a>
+        <a data-reveal class="feature-card feature-clipboard" href="#clipboard" aria-labelledby="feature-clipboard-title">
+          <div class="feature-content">
+            <div class="feature-visual"><img src="./assets/app-clipboard.webp" width="780" height="506" loading="lazy"
+              alt="Poppy’s Clipboard tab listing recently copied snippets"></div>
+            <div class="feature-caption"><h3 id="feature-clipboard-title" data-scramble>Find what you copied</h3><p>Find and copy text or screenshots you’ve used recently.</p></div>
+          </div>
+        </a>
+      </div>
+    </section>
+    <section class="closing" data-reveal aria-labelledby="closing-title">
+      <img src="./assets/poppy.png" width="48" height="48" alt="">
+      <h2 id="closing-title" data-scramble>Poppy for Windows.</h2>
+      <a class="download" href="__INSTALLER_URL__">__INSTALLER_LABEL__</a>
+      <p>Free and open source · No Poppy account · Notes and clipboard history stay on your PC__INSTALLER_NOTE__</p>
+    </section>
+  </main>
+  <footer class="site-footer" data-reveal>
+    <a class="brand" href="#top"><img src="./assets/poppy.png" width="24" height="24" alt="">Poppy</a>
+    <nav aria-label="Project links">
+      <a href="https://github.com/antaripnandi/poppy">GitHub</a>
+      <a href="https://github.com/antaripnandi/poppy/blob/main/docs/voice-typing.md">Voice typing setup</a>
+      <a href="https://github.com/antaripnandi/poppy/blob/main/LICENSE">MIT License</a>
+    </nav>
+    <p class="credit"><a href="https://www.joshwoodward.com/song/MorningBlue">“Morning Blue” lyrics</a> by Josh Woodward, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. <a href="https://commons.wikimedia.org/wiki/File:Josh_Wooward_-_The_Simple_Life.jpg">Cover art</a> resized, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>.</p>
+  </footer>
+</body>
+</html>
