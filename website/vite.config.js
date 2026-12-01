@@ -19,7 +19,7 @@ function httpsURL(value) {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, fileURLToPath(new URL(".", import.meta.url)), "POPPY_");
-  const site = httpsURL(env.POPPY_SITE_URL);
+  const site = httpsURL(env.POPPY_SITE_URL || "https://poppy.antarip.in");
   const publicInstaller = httpsURL(env.POPPY_INSTALLER_URL);
 
   return {
