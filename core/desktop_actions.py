@@ -114,8 +114,8 @@ def type_in_field(text, expected=None, *, limit=500):
     return count == len(inputs)
 
 
-def browser_tabs(window, *, activate=None, cancelled=None):
-    """Read browser chrome only. Use on a worker thread."""
+def browser_tabs(window, *, activate=None, cancelled=None, include_notepad=False):
+    """Read tab titles from browser chrome or tabbed Notepad on a worker thread."""
     import win32gui
     import win32process
 
@@ -123,7 +123,8 @@ def browser_tabs(window, *, activate=None, cancelled=None):
     if not win32gui.IsWindow(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
         return None
     try:
-        if psutil.Process(pid).name().casefold() not in _BROWSERS:
+        name = psutil.Process(pid).name().casefold()
+        if name not in _BROWSERS and not (include_notepad and name == "notepad.exe"):
             return None
         with _windows_com_interface("e22ad333-b25f-460c-83d0-0581107395c9",
                                     "34723aff-0c9d-49d0-9896-7ab52df8cd8a") as (client, _):

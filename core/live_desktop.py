@@ -16,7 +16,7 @@ from pywintypes import error as WindowsError
 
 from poppy.core import dictation_windows as native
 from poppy.core import live_accessibility
-from poppy.core.desktop_actions import foreground_window, launch_app, shell_app, type_in_field
+from poppy.core.desktop_actions import _BROWSERS, browser_tabs, foreground_window, launch_app, shell_app, type_in_field
 from poppy.core.system_features import AppLauncherIndexer, current_desktop_windows, window_exe_path
 
 
@@ -29,10 +29,17 @@ def mentioned(name, speech):
     return bool(name and f" {name} " in f" {words(speech)} ")
 
 
-_APP_ALIASES = {"editor": "notepad", "note pad": "notepad", "di": "dia", "d i": "dia", "terminal": "windows terminal"}
+_APP_ALIASES = {"editor": "notepad", "note pad": "notepad", "di": "dia", "d i": "dia", "terminal": "windows terminal",
+                "google chrome": "chrome", "microsoft edge": "edge", "mozilla firefox": "firefox", "brave browser": "brave"}
 _APP_EXES = {"windows terminal": {"windowsterminal", "wt"}, "notepad": {"notepad"},
              "file explorer": {"explorer"}, "task manager": {"taskmgr"}, "calculator": {"calculatorapp"},
-             "dia": {"dia"}, "spotify": {"spotify"}}
+             "dia": {"dia"}, "spotify": {"spotify"}, "edge": {"msedge"}}
+
+
+def app_names(name):
+    spoken = words(name)
+    label = _APP_ALIASES.get(spoken, spoken)
+    return tuple(dict.fromkeys((spoken, label, *(alias for alias, app in _APP_ALIASES.items() if app == label))))
 
 
 def _app_window(candidates):
@@ -101,32 +108,43 @@ def _activate(window):
 
 def open_registered_app(name, cancel):
     label = _APP_ALIASES.get(words(name), words(name))
-    entry = shell_app(label) or (shell_app("terminal") if label == "windows terminal" else None)
-    if entry is None:
-        entry = next((item for item in AppLauncherIndexer.get_installed_apps()
-                      if words(item["name"]) == label and item["cmd"] != "lock"), None)
-    if entry is None:
-        return {"error": "app_not_found", "app": name}, None
+    if not label or cancel.is_set():
+        return {"error": "cancelled" if cancel.is_set() else "app_not_found"}, None
     candidates = _app_windows(label)
     existing = _app_window(candidates)
-    if cancel.is_set():
-        return {"error": "cancelled"}, None
     if existing:
         window, _ = existing
-        if _activate(window):
-            return {"verified": True, "focused": True, "app": entry["name"]}, window
-        return {"error": "focus_not_verified", "app_open": True, "app": entry["name"]}, None
+        if not cancel.is_set() and _activate(window):
+            return {"verified": True, "focused": True, "app": name}, window
+        return {"error": "focus_not_verified", "app_open": True, "app": name}, None
     if candidates:
         return {"error": "ambiguous_window", "windows": [title[:120] for _, title in candidates[:5]]}, None
+    names = app_names(name)
+    entry = next((match for alias in names if (match := shell_app(alias)) is not None), None)
+    if entry is None:
+        entry = next((item for item in AppLauncherIndexer.get_installed_apps()
+                      if words(item["name"]) in names and item["cmd"] != "lock"), None)
+    if entry is None and label == "notepad":
+        system_root = os.environ.get("SystemRoot")
+        path = Path(system_root) / "System32" / "notepad.exe" if system_root else None
+        if path is not None and path.is_file():
+            entry = {"name": "Notepad", "cmd": str(path)}
+    if entry is None:
+        return {"error": "app_not_found", "app": name}, None
+    if cancel.is_set():
+        return {"error": "cancelled"}, None
     launch_app(entry["cmd"])
+    opened = None
     for _ in range(28):
         if cancel.wait(0.12):
             return {"error": "cancelled"}, None
         opened = _app_window(_app_windows(label))
         if opened:
             window, _ = opened
-            focused = foreground_window() == window
-            return {"verified": True, "focused": focused, "app": entry["name"]}, window if focused else None
+            if foreground_window() == window:
+                return {"verified": True, "focused": True, "app": entry["name"]}, window
+    if opened:
+        return {"error": "focus_not_verified", "app_open": True, "app": entry["name"]}, None
     return {"error": "launch_requested_unverified", "app": entry["name"]}, None
 
 
@@ -355,6 +373,114 @@ def _focused_editor():
 def _same_document(actual, previous):
     return (actual.target, actual.window, actual.title, actual.text) == (
         previous.target, previous.window, previous.title, previous.text)
+
+
+def _send_key(window, key, cancel, *, modifiers=(), focus=None):
+    """Send one fixed shortcut while the intended window still owns keyboard focus."""
+    user = native._user32()
+    if any(user.GetAsyncKeyState(code) < 0 for code in (0x01, 0x02, 0x10, 0x11, 0x12, 0x5B, 0x5C, key)):
+        return {"error": "release_keys_and_try_again"}
+    pressed = (*modifiers, key)
+    events = [*((code, 0) for code in pressed), *((code, 2) for code in reversed(pressed))]
+    inputs = (native._Input * len(events))(*(
+        native._Input(1, native._InputData(key=native._KeyInput(code, 0, flag, 0, 0))) for code, flag in events
+    ))
+    matches_window = foreground_window() == window
+    current = native._focused_window()
+    if (cancel.is_set() or not matches_window or not current or current[0] != window[0]
+            or (focus is not None and current != focus)):
+        return {"error": "focus_changed"}
+    sent = user.SendInput(len(inputs), inputs, ct.sizeof(native._Input))
+    if sent == len(inputs):
+        return {"requested": True}
+    if sent:
+        # Release only keys whose down events Windows accepted. Never retry a partial command.
+        releases = inputs[max(sent, len(inputs) - sent):]
+        if releases:
+            release = (native._Input * len(releases))(*releases)
+            user.SendInput(len(release), release, ct.sizeof(native._Input))
+        return {"error": "input_unverified", "do_not_retry": True}
+    return {"error": "input_blocked"}
+
+
+def enter_after_edit(edit, cancel, *, confirmed):
+    """Use Enter only in the exact field with the last verified, nonempty edit."""
+    if edit is None or not edit.after.strip() or cancel.is_set():
+        return {"error": "no_recent_draft"}, None
+    document = edit.document
+    try:
+        executable = psutil.Process(document.window[1]).name().casefold()
+    except psutil.Error:
+        return {"error": "draft_window_unavailable"}, None
+    if executable in {"windowsterminal.exe", "wt.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "wsl.exe"}:
+        return {"error": "enter_unavailable_in_terminal"}, None
+    if _focused_editor() != document or cancel.is_set():
+        return {"error": "draft_or_focus_changed"}, None
+    if not confirmed:
+        return {"confirmation_required": True, "window": document.title[:140]}, edit
+    return _send_key(document.window, win32con.VK_RETURN, cancel, focus=document.target[:2]), None
+
+
+_TAB_KEYS = {
+    "new": (ord("T"), (win32con.VK_CONTROL,)),
+    "next": (win32con.VK_TAB, (win32con.VK_CONTROL,)),
+    "previous": (win32con.VK_TAB, (win32con.VK_CONTROL, win32con.VK_SHIFT)),
+    "reopen": (ord("T"), (win32con.VK_CONTROL, win32con.VK_SHIFT)),
+    "close": (ord("W"), (win32con.VK_CONTROL,)),
+}
+_TAB_APPS = _BROWSERS | {"notepad.exe"}
+
+
+def tab_action(window, operation, app, cancel):
+    if window is None or window[1] == os.getpid() or foreground_window() != window or cancel.is_set():
+        return {"error": "focus_a_browser_or_notepad"}
+    try:
+        process = psutil.Process(window[1]).name().casefold()
+    except psutil.Error:
+        return {"error": "window_changed"}
+    label = words(app) if app else ""
+    if label and label != "browser":
+        label = _APP_ALIASES.get(label, label)
+        targets = {stem + ".exe" for stem in _APP_EXES.get(label, {label})} & _TAB_APPS
+        if process not in targets:
+            if not targets or operation != "new":
+                return {"error": "requested_app_not_focused", "app": app}
+            result, window = open_registered_app(app, cancel)
+            if window is None:
+                return result
+            try:
+                process = psutil.Process(window[1]).name().casefold()
+            except psutil.Error:
+                return {"error": "window_changed"}
+            if process not in targets:
+                return {"error": "requested_app_not_focused", "app": app}
+    if process not in _TAB_APPS:
+        return {"error": "focus_a_browser_or_notepad"}
+    is_notepad = process == "notepad.exe"
+    if label == "browser" and is_notepad:
+        return {"error": "focus_a_browser"}
+    if operation == "reopen" and is_notepad:
+        return {"error": "reopen_tab_available_in_browser"}
+    before = browser_tabs(window, include_notepad=True)
+    if is_notepad and not before:
+        return {"error": "notepad_tabs_unavailable"}
+    if operation == "close" and (before is None or len(before) < 2):
+        return {"error": "cannot_verify_another_tab_is_open"}
+    title = win32gui.GetWindowText(window[0])
+    key, modifiers = _TAB_KEYS[operation]
+    requested = _send_key(window, key, cancel, modifiers=modifiers)
+    if not requested.get("requested"):
+        return requested
+    deadline = time.monotonic() + 1.1
+    while not cancel.wait(0.10) and time.monotonic() < deadline and foreground_window() == window:
+        if operation in {"next", "previous"}:
+            if win32gui.GetWindowText(window[0]) != title:
+                return {"verified": True, "operation": operation}
+        elif before:
+            after = browser_tabs(window, include_notepad=True)
+            if after and (len(after) < len(before) if operation == "close" else len(after) > len(before)):
+                return {"verified": True, "operation": operation, "tab_count": len(after)}
+    return {"requested": True, "operation": operation, "do_not_retry": True}
 
 
 def _sentence_at(text, offset):

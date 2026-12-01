@@ -246,6 +246,8 @@ class LiveAssistant(QObject):
         self._recorded_turn = False
         self._pending_recycle = None
         self._pending_click = None
+        self._pending_enter = None
+        self._enter_until = 0.0
         self._app_control = False
         self._last_scroll = None
         self._muted = False
@@ -281,6 +283,8 @@ class LiveAssistant(QObject):
         self._recorded_turn = False
         self._pending_recycle = None
         self._pending_click = None
+        self._pending_enter = None
+        self._enter_until = 0.0
         self._app_control = bool(config.get("live_app_control", False))
         self._last_scroll = None
         self._window = self._edit = self._file = None
@@ -520,6 +524,7 @@ class LiveAssistant(QObject):
             if phrase in {"stop", "stop working", "cancel that", "cancel task"}:
                 self._pending_recycle = None
                 self._pending_click = None
+                self._pending_enter = None
                 self._cancel_all(reply=True)
                 self._speech = ""
                 self._status("Task canceled")
@@ -560,6 +565,8 @@ class LiveAssistant(QObject):
         self._voice_open = False
         self._pending_recycle = None
         self._pending_click = None
+        self._pending_enter = None
+        self._enter_until = 0.0
         self._last_scroll = None
         self._interrupted()
         self._focus = self._foreground = self._window = None
@@ -570,6 +577,7 @@ class LiveAssistant(QObject):
             self._muted = muted
             if muted:
                 self._cancel_all(reply=True)
+                self._pending_enter = None
                 self._speech = ""
                 self._voice_open = False
             self.mute_worker.emit(muted)
@@ -626,7 +634,7 @@ class LiveAssistant(QObject):
                                      "switch_window", "open_file", "poppy_tab", "focus_timer", "switch_browser_tab",
                                      "scroll_window", "media_playback", "close_window", "move_pointer", "confirm_recycle",
                                      "look_at_screen", "system_volume", "system_brightness", "sticky_note",
-                                     "clean_copied_link", "act_in_app", "confirm_click"}
+                                     "clean_copied_link", "act_in_app", "confirm_click", "press_enter", "tab_action"}
             effect = ("edit" if call.name in {"insert_text", "revise_text", "undo_edit"} else
                       call.name if call.name == "look_at_screen" else (call.name, tuple(sorted(call.args.items()))))
             if mutating and effect in self._performed:
@@ -691,12 +699,29 @@ class LiveAssistant(QObject):
         if name == "system_brightness":
             self._set_brightness(call)
             return
+        if name in {"act_in_app", "confirm_click", "press_enter", "tab_action"} and not self._app_control:
+            self._result(call, {"error": "app_control_disabled"})
+            return
+        if name in {"insert_text", "revise_text", "undo_edit"}:
+            self._enter_until = 0.0
+        if name in {"insert_text", "revise_text", "undo_edit", "open_app", "switch_window", "tab_action",
+                    "act_in_app", "confirm_click", "prepare_recycle"}:
+            self._pending_enter = None
+        if name == "press_enter":
+            pending, self._pending_enter = self._pending_enter, None
+            self._pending_click = None
+            now = time.monotonic()
+            if args["operation"] == "confirm":
+                if pending is None or now >= pending[1] or pending[0] is not self._edit:
+                    self._result(call, {"error": "no_pending_enter"})
+                    return
+                self._enter_until = 0.0
+            elif self._edit is None or now >= self._enter_until:
+                self._result(call, {"error": "no_recent_draft"})
+                return
         click_target = None
         if name in {"act_in_app", "confirm_click"}:
             pending, self._pending_click = self._pending_click, None
-            if not self._app_control:
-                self._result(call, {"error": "app_control_disabled"})
-                return
             if name == "confirm_click":
                 if pending is None or time.monotonic() >= pending[1] or self._foreground != pending[0][0]:
                     self._result(call, {"error": "no_pending_control"})
@@ -832,6 +857,10 @@ class LiveAssistant(QObject):
             return desktop.live_accessibility.click_control(window or foreground, args["label"], cancel)
         if name == "confirm_click":
             return desktop.live_accessibility.click_control(click_target[0], click_target[1], cancel, approved=click_target)
+        if name == "press_enter":
+            return desktop.enter_after_edit(last_edit, cancel, confirmed=args["operation"] == "confirm")
+        if name == "tab_action":
+            return desktop.tab_action(window or foreground, args["operation"], args.get("app"), cancel), None
         if name == "media_playback":
             return self._notch.media_manager.control_playback(args["operation"], args.get("source"), cancel), None
         if name == "open_app":
@@ -889,6 +918,8 @@ class LiveAssistant(QObject):
                 self._window = local
             elif call.name in {"insert_text", "revise_text", "undo_edit"}:
                 self._edit = local if call.name != "undo_edit" else None
+                if self._edit is not None and self._edit.after.strip():
+                    self._enter_until = time.monotonic() + 90
             elif call.name == "find_file":
                 self._file = local
             elif call.name == "prepare_recycle":
@@ -897,6 +928,9 @@ class LiveAssistant(QObject):
             elif call.name == "act_in_app":
                 self._pending_click = local, time.monotonic() + 20
                 self._status(f"Confirm click · {local[1][:48]}")
+            elif call.name == "press_enter":
+                self._pending_enter = local, time.monotonic() + 25
+                self._status("Say Confirm Enter")
         if result.get("sources"):
             self._show_sources(result["sources"])
         self._result(call, result)
@@ -937,6 +971,8 @@ class LiveAssistant(QObject):
         self._start_pending = None
         self._pending_recycle = None
         self._pending_click = None
+        self._pending_enter = None
+        self._enter_until = 0.0
         self._device_refresh.stop()
         self._dismiss_status.stop()
         if not self._active:
@@ -967,6 +1003,8 @@ class LiveAssistant(QObject):
         self._speech = self._reply = ""
         self._pending_recycle = None
         self._pending_click = None
+        self._pending_enter = None
+        self._enter_until = 0.0
         self._edit = self._file = self._window = self._research = None
 
     @Slot()

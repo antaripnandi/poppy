@@ -578,3 +578,130 @@ def test_click_confirmation_is_consumed_once(audit_app, monkeypatch):
     assert responses[-1]["response"] == {"error": "no_pending_control"}
     controller.hang_up()
     parent.close()
+
+
+def test_enter_requires_an_explicit_preparation_and_a_separate_confirmation():
+    options = {"prior_urls": set(), "prior_file": None}
+    assert "press_enter" not in {item["name"] for item in tools.declarations(False)}
+    assert "press_enter" in {item["name"] for item in tools.declarations(False, app_control=True)}
+    assert tools.local_permission("press_enter", {"operation": "prepare"}, "Write hello and hit Enter.", **options)
+    assert tools.local_permission("press_enter", {"operation": "prepare"}, "Send the message.", **options)
+    assert tools.local_permission("press_enter", {"operation": "confirm"}, "Confirm Enter.", **options)
+    for speech in ("Write hello", "Write hello and press Enter", "Write confirm enter", "Yes"):
+        assert not tools.local_permission("press_enter", {"operation": "confirm"}, speech, **options)
+    assert not tools.local_permission("press_enter", {"operation": "prepare"}, "How do I press Enter?", **options)
+
+
+def test_enter_confirmation_targets_the_exact_verified_draft(audit_app, monkeypatch):
+    parent, controller = _controller()
+    controller._app_control = True
+    draft = desktop.Editor((10, 11), (10, 20), "Messenger", "hello", (5, 5))
+    edit = desktop.Edit(draft, 0, "", "hello", 0, "hello")
+    responses, sent = [], []
+    controller.send_response.connect(responses.append)
+    controller._edit = edit
+    controller._enter_until = time.monotonic() + 30
+    monkeypatch.setattr(live_assistant, "Thread", lambda target, **_: SimpleNamespace(start=target))
+    monkeypatch.setattr(desktop.psutil, "Process", lambda _: SimpleNamespace(name=lambda: "Messenger.exe"))
+    monkeypatch.setattr(desktop, "_focused_editor", lambda: draft)
+    monkeypatch.setattr(desktop, "_send_key", lambda *args, **kwargs:
+                        sent.append((args[0], args[1], kwargs["focus"])) or {"requested": True})
+
+    def request(identifier, phrase, operation):
+        controller._new_turn = True
+        controller._caption("You", phrase)
+        controller._calls([{"id": identifier, "name": "press_enter", "args": {"operation": operation}}])
+
+    request("prepare", "Press Enter", "prepare")
+    assert responses[-1]["response"]["confirmation_required"] and not sent
+    request("confirm", "Confirm Enter", "confirm")
+    assert sent == [(draft.window, desktop.win32con.VK_RETURN, draft.target)]
+    request("repeat", "Confirm Enter", "confirm")
+    assert len(sent) == 1 and responses[-1]["response"]["error"] == "no_pending_enter"
+
+    moved = desktop.Editor(draft.target, draft.window, draft.title, draft.text, (4, 4))
+    monkeypatch.setattr(desktop, "_focused_editor", lambda: moved)
+    assert desktop.enter_after_edit(edit, Event(), confirmed=True)[0] == {"error": "draft_or_focus_changed"}
+    assert len(sent) == 1
+    controller.hang_up()
+    parent.close()
+
+
+def test_shortcut_releases_only_keys_windows_accepted(monkeypatch):
+    window = (10, 20)
+    sent = []
+
+    def send(count, events, _):
+        sent.append([(event.data.key.key, event.data.key.flags) for event in events])
+        return 1 if len(sent) == 1 else count
+
+    monkeypatch.setattr(desktop, "foreground_window", lambda: window)
+    monkeypatch.setattr(desktop.native, "_focused_window", lambda: (10, 11))
+    monkeypatch.setattr(desktop.native, "_user32", lambda: SimpleNamespace(GetAsyncKeyState=lambda _: 0, SendInput=send))
+    assert desktop._send_key(window, ord("T"), Event(), modifiers=(0x11, 0x10))["do_not_retry"]
+    assert sent[1] == [(0x11, 2)]
+    cancel = Event()
+    cancel.set()
+    assert desktop._send_key(window, 0x0D, cancel) == {"error": "focus_changed"}
+    assert len(sent) == 2
+
+
+def test_new_tabs_bind_the_requested_application_and_check_tab_count(monkeypatch):
+    options = {"prior_urls": set(), "prior_file": None}
+    assert tools.local_permission("tab_action", {"operation": "new", "app": "Notepad"},
+                                  "Open Notepad and then open a new tab", **options)
+    assert tools.local_permission("tab_action", {"operation": "new", "app": "Chrome"},
+                                  "Open a new tab in Google Chrome", **options)
+    assert not tools.local_permission("tab_action", {"operation": "new"}, "Open a new tab in Notepad", **options)
+    assert not tools.local_permission("tab_action", {"operation": "new"}, "How do I open a new tab?", **options)
+    window = (10, 20)
+    sent = []
+    monkeypatch.setattr(desktop, "foreground_window", lambda: window)
+    monkeypatch.setattr(desktop.psutil, "Process", lambda _: SimpleNamespace(name=lambda: "notepad.exe"))
+    monkeypatch.setattr(desktop.win32gui, "GetWindowText", lambda _: "Notepad")
+    monkeypatch.setattr(desktop, "browser_tabs", lambda *_, **__: ["Untitled"] if not sent else ["Untitled", "Untitled"])
+    monkeypatch.setattr(desktop, "_send_key", lambda *args, **kwargs:
+                        sent.append((args[0], args[1], kwargs["modifiers"])) or {"requested": True})
+    assert desktop.tab_action(window, "close", "Chrome", Event())["error"] == "requested_app_not_focused"
+    assert desktop.tab_action(window, "close", None, Event())["error"] == "cannot_verify_another_tab_is_open"
+    assert desktop.tab_action(window, "new", "Notepad", Event())["verified"]
+    assert sent == [(window, ord("T"), (desktop.win32con.VK_CONTROL,))]
+
+
+def test_new_tab_can_focus_an_explicitly_named_browser(monkeypatch):
+    original, browser = (10, 20), (30, 40)
+    focus = [original]
+    sent = []
+    monkeypatch.setattr(desktop, "foreground_window", lambda: focus[0])
+    monkeypatch.setattr(desktop.psutil, "Process", lambda pid: SimpleNamespace(
+        name=lambda: "chrome.exe" if pid == browser[1] else "notepad.exe"))
+    monkeypatch.setattr(desktop.win32gui, "GetWindowText", lambda _: "Chrome")
+    monkeypatch.setattr(desktop, "browser_tabs", lambda *_, **__: ["Home"] if not sent else ["Home", "New tab"])
+
+    def activate(name, cancel):
+        assert name == "Google Chrome"
+        focus[0] = browser
+        return {"verified": True}, browser
+
+    monkeypatch.setattr(desktop, "open_registered_app", activate)
+    monkeypatch.setattr(desktop, "_send_key", lambda window, *_, **__: sent.append(window) or {"requested": True})
+    assert desktop.tab_action(original, "new", "Google Chrome", Event())["verified"]
+    assert sent == [browser]
+
+
+def test_notepad_launch_falls_back_to_windows_binary_and_waits_for_focus(tmp_path, monkeypatch):
+    system32 = tmp_path / "System32"
+    system32.mkdir()
+    executable = system32 / "notepad.exe"
+    executable.touch()
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setattr(desktop, "shell_app", lambda _: None)
+    monkeypatch.setattr(desktop.AppLauncherIndexer, "get_installed_apps", lambda: [])
+    candidates = iter([[], [((10, 20), "Notepad")], [((10, 20), "Notepad")]])
+    focus = iter([(10, 99), (10, 99), (10, 99), (10, 20), (10, 20)])
+    monkeypatch.setattr(desktop, "_app_windows", lambda _: next(candidates))
+    monkeypatch.setattr(desktop, "foreground_window", lambda: next(focus))
+    launched = []
+    monkeypatch.setattr(desktop, "launch_app", launched.append)
+    result, window = desktop.open_registered_app("Notepad", Event())
+    assert launched == [str(executable)] and result["focused"] and window == (10, 20)

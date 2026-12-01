@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from poppy.core.actions import browser_address
-from poppy.core.live_desktop import mentioned, words
+from poppy.core.live_desktop import app_names, mentioned, words
 from poppy.core.weather_manager import city_search_results, city_search_url
 
 
@@ -40,6 +40,11 @@ TOOLS = {
     "act_in_app": Tool("Click one visible, uniquely named button, link, or menu item in the focused app. "
                        "Pass its exact spoken label.", (("label", 180),)),
     "confirm_click": Tool("Confirm the pending click only after the user separately says Confirm click."),
+    "press_enter": Tool("Press Enter in the last verified draft field. Use operation prepare after a direct request "
+                        "to press Enter or send the draft, and confirm only after the user separately says Confirm Enter.",
+                        (("operation", 7),)),
+    "tab_action": Tool("Control tabs in the focused browser or tabbed Notepad. Operation is new, next, previous, "
+                       "close, or reopen (browser only). Include app when the user names it.", (("operation", 8), ("app?", 80))),
     "extract_page": Tool("Read a previously returned public search result. Pass its exact URL.", (
         ("url", 1200), ("query?", 240)), True),
     "open_app": Tool("Launch or switch to a named Windows app. Pass the app name spoken by the user.", (("app", 90),)),
@@ -88,7 +93,9 @@ TOOLS = {
 
 
 _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
-                ("read_window", "detail"): ["controls", "text", "document"]}
+                ("read_window", "detail"): ["controls", "text", "document"],
+                ("press_enter", "operation"): ["prepare", "confirm"],
+                ("tab_action", "operation"): ["new", "next", "previous", "close", "reopen"]}
 
 
 def declarations(tavily, *, app_control=False):
@@ -103,7 +110,7 @@ def declarations(tavily, *, app_control=False):
         **({"behavior": "NON_BLOCKING"} if tool.background else {}),
     } for name, tool in TOOLS.items()
         if (tavily or name not in {"search_web", "extract_page"})
-        and (app_control or name not in {"act_in_app", "confirm_click"})]
+        and (app_control or name not in {"act_in_app", "confirm_click", "press_enter", "tab_action"})]
 
 
 def arguments(name, supplied, tavily):
@@ -224,6 +231,34 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
             rf"(?:on )?(?:the )?{re.escape(label)}(?: (?:button|link|menu item))?(?: please)?", words(speech)))
     if name == "confirm_click":
         return words(speech) == "confirm click"
+    if name == "press_enter":
+        phrase = words(speech)
+        if args["operation"] == "confirm":
+            return phrase in {"confirm enter", "confirm send"}
+        return args["operation"] == "prepare" and bool(re.search(
+            r"(?:^(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*|\b(?:and(?: then)?|then) )"
+            r"(?:(?:press|hit) (?:the )?(?:enter|return)(?: key)?|send (?:it|this|(?:the|this) (?:draft|message)))"
+            r"(?: to send(?: it| (?:the|this) (?:draft|message))?)?(?: please)?$", phrase))
+    if name == "tab_action":
+        app = args.get("app", "")
+        aliases = app_names(app) if app else ()
+        target = "|".join(re.escape(alias) for alias in aliases if alias)
+        if app and not target:
+            return False
+        operation = {
+            "new": r"(?:(?:open|create|add|make) )?(?:a |another )?new (?:browser )?tab",
+            "next": r"(?:(?:go|switch|move) to )?(?:the )?next tab",
+            "previous": r"(?:(?:go|switch|move) to )?(?:the )?previous tab",
+            "close": r"close (?:(?:the|my) )?(?:current |active |this )?tab",
+            "reopen": r"(?:reopen|re open|restore) (?:the )?(?:last )?(?:closed )?tab",
+        }.get(args["operation"])
+        if not operation or (not app and mentioned("browser", speech)):
+            return False
+        opening = rf"(?:(?:open|launch|switch to) (?:{target}) (?:and(?: then)?|then) )?" if target else ""
+        destination = rf"(?: (?:in|on) (?:the |my )?(?:{target}))?" if target else ""
+        return bool((not app or any(mentioned(alias, speech) for alias in aliases)) and re.fullmatch(
+            rf"(?:(?:hey poppy|poppy|please|(?:can|could|would) you) )*{opening}{operation}{destination}(?: please)?",
+            words(speech)))
     if name == "list_windows":
         return said(("windows", "apps", "applications")) and said(("open", "running", "list", "show", "what", "which"))
     if name == "open_app":
@@ -232,9 +267,9 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
                      opening_clause, re.I):
             return False
         app = words(args["app"])
-        aliases = {"windows terminal": ("terminal",), "terminal": ("windows terminal",),
-                   "dia": ("di", "d i", "opendi", "opendia"), "notepad": ("editor", "note pad")}
-        return (said(_OPEN) or app == "dia" and said(("opendi", "opendia"))) and said((app, *aliases.get(app, ())))
+        if app == "dia" and said(("opendi", "opendia")):
+            return True
+        return said(_OPEN) and said(app_names(app))
     if name == "switch_window":
         return said(_OPEN) and mentioned(args["title"], speech)
     if name == "close_window":

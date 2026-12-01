@@ -44,7 +44,7 @@ class DictationSettings(QWidget):
         layout.addWidget(SettingRow("Live conversation", "Press Ctrl+Alt+A once to start Gemini voice. Press again to hang up.",
                                     self.live_assistant))
         self.live_app_control = ToggleSwitch()
-        layout.addWidget(SettingRow("Allow app control", "Click named controls by voice. Sensitive actions ask first.",
+        layout.addWidget(SettingRow("Allow app control", "Use controls, tabs, and Enter by voice. Sending asks first.",
                                     self.live_app_control))
         self.live_remember = ToggleSwitch()
         layout.addWidget(SettingRow("Remember Live conversation",

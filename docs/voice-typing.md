@@ -73,6 +73,10 @@ Try “What app am I using?”, “List the buttons in this window”, or “Rea
 
 Enable **Allow app control** in Voice typing, then start a new conversation. Say “Click the Settings button” to invoke a uniquely named control in the foreground app. For sensitive actions such as **Send** or **Delete**, Poppy names the control and asks you to say “Confirm click.” The original window and control must still match.
 
+For messengers that send with Enter, say “Write hi and press Enter” or “Press Enter” after Poppy writes a draft. Say “Confirm Enter” when prompted. Poppy checks the same field, draft, and caret before pressing the key. The app decides whether Enter sends the message or adds a new line.
+
+With app control on, try “Open a new tab”, “Switch to the next tab”, “Close the current tab”, or “Reopen the last closed tab” in a supported browser. You can also say “Open Notepad and then open a new tab” on a Windows version with tabbed Notepad.
+
 Try “What windows are open?”, “What’s on my calendar today?”, “How much screen time today?”, or “What song is playing?”. For actions, try “Make a sticky note to bring my charger”, “Set Spotify volume to 30 percent”, “Lower brightness to 50 percent”, “Next track”, or “Reset my focus timer”. “Clean the copied link” removes tracking parameters on this PC and copies the cleaned URL. Per-app volume uses the Windows mixer for apps with an active audio session.
 
 Enable **Remember Live conversation** to restore recent completed exchanges after hanging up or restarting. Poppy stores up to 32 exchanges as encrypted text on this PC and sends them to Gemini when a new call starts. Right-click the Live pill and choose **Clear saved conversation** to erase the local transcript and end the current call.
