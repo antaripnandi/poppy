@@ -1,6 +1,7 @@
 """Live conversation controls and locally authorized tool dispatch."""
 
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from datetime import date
 import logging
 import os
@@ -21,9 +22,10 @@ from poppy.core.app_mixer import apply_app_volume
 from poppy.core.desktop_actions import active_window_title, browser_tabs, foreground_window
 from poppy.core.live_conversation import LiveConversation
 from poppy.core.live_history import LiveHistory
+from poppy.core.live_plan import LivePlanReview, step_signature
 from poppy.core.live_tools import (
-    TOOLS, Research, arguments, declarations, find_file, local_permission, needs_opened_editor, public_url,
-    request_failure, weather,
+    APP_CONTROL, TOOLS, Research, arguments, confirmation, declarations, find_file, local_permission, needs_opened_editor,
+    plan_steps, public_url, request_failure, weather,
 )
 from poppy.core.screen_assistant import live_jpeg, pointer_window, screen_snapshot, send_pointer_action, visible_window_snapshot
 from poppy.core.screentime_manager import _get_idle_seconds
@@ -34,6 +36,9 @@ from poppy.ui.theme import set_widget_style
 
 
 _LOG = logging.getLogger(__name__)
+_PLAN_OBSERVATIONS = frozenset({"look_at_screen", "where_now", "list_windows", "read_window", "list_browser_tabs",
+                               "find_file", "get_weather", "search_web", "extract_page", "current_track"})
+_PLAN_OFFLINE_CHECKS = _PLAN_OBSERVATIONS | {"open_app", "switch_window", "tab_action", "switch_browser_tab", "open_page"}
 _TOOL_FEEDBACK = {
     "voice_request_not_heard": "No usable voice transcript",
     "voice_request_did_not_match_tool": "Command wording wasn’t recognized",
@@ -55,7 +60,14 @@ _TOOL_FEEDBACK = {
     "control_name_ambiguous": "More than one control matches",
     "control_lookup_limited": "Windows couldn’t finish reading controls",
     "control_invoke_unavailable": "Windows couldn’t activate that control",
+    "control_focus_not_verified": "Windows didn’t focus that field",
     "tool_timed_out": "The Windows action timed out",
+    "plan_does_not_match_request": "The proposed steps didn’t match your request",
+    "plan_review_unavailable": "Gemini couldn’t check the task",
+    "plan_review_rate_limited": "Gemini’s task checker is rate limited",
+    "plan_review_timed_out": "Checking the task timed out",
+    "destination_not_verified": "The requested destination wasn’t verified",
+    "file_unavailable": "That file result is no longer available",
 }
 
 
@@ -66,6 +78,18 @@ class Call:
     args: dict
     cancelled: Event
     deadline: float
+
+
+@dataclass
+class SpokenPlan:
+    call: Call
+    speech: str
+    steps: deque
+    receipts: list = field(default_factory=list)
+    current: Call | None = None
+    editor_target: tuple | None = None
+    image: bytes = b""
+    review_retried: bool = False
 
 
 class LiveBubble(CursorBubble):
@@ -277,6 +301,14 @@ class LiveAssistant(QObject):
         self._voice_open = False
         self._provider_activity = False
         self._denied = set()
+        self._plan = None
+        self._plan_rounds = 0
+        self._plan_follow_up = False
+        self._plan_key = ""
+        self._plan_review = LivePlanReview(self)
+        self._plan_review.finished.connect(self._reviewed_plan)
+        self._file_until = 0.0
+        self._confirmation_at = self._utterance_at = 0.0
         self._display_status = ""
         self._feedback = ""
         self._feedback_timer = QTimer(self, interval=3600, singleShot=True)
@@ -311,13 +343,18 @@ class LiveAssistant(QObject):
         self._capture_focus()
         self._speech = self._reply = ""
         self._new_turn = True
+        self._plan_key = key
+        self._plan_rounds = 0
+        self._plan_follow_up = False
+        self._file_until = 0.0
+        self._confirmation_at = self._utterance_at = 0.0
         self._history = LiveHistory() if config.get("live_remember", False) else None
         self._recorded_turn = False
         self._pending_recycle = None
         self._pending_click = None
         self._pending_enter = None
         self._enter_until = 0.0
-        self._app_control = bool(config.get("live_app_control", False))
+        self._app_control = bool(config.get("live_app_control", True))
         self._last_scroll = None
         self._window = self._edit = self._file = None
         self._named_destination = False
@@ -346,7 +383,8 @@ class LiveAssistant(QObject):
             self._devices.audioOutputsChanged.connect(self._queue_device_refresh)
         self._thread = thread = QThread(self)
         worker = self._worker = LiveConversation(
-            key, declarations(tavily, app_control=self._app_control), headphones=headphones, google_search=not tavily,
+            key, declarations(tavily, app_control=self._app_control, planned_only=True),
+            headphones=headphones, google_search=not tavily,
             roman=config.get("output_script") == "roman",
             idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3,
             input_id=bytes(self._devices.defaultAudioInput().id()),
@@ -489,8 +527,13 @@ class LiveAssistant(QObject):
             finally:
                 self._bubble.present()
             if encoded:
-                response = {"id": call.id, "name": call.name, "response": {"view": call.args["target"], "shared": True}}
-                self.send_image_response.emit(encoded, response)
+                result = {"view": call.args["target"], "shared": True}
+                if self._plan is not None and self._plan.current is call:
+                    self._plan.image = encoded
+                    self._result(call, result)
+                else:
+                    response = {"id": call.id, "name": call.name, "response": result}
+                    self.send_image_response.emit(encoded, response)
             else:
                 self._status("View unavailable")
                 self._result(call, {"error": "window_changed_or_capture_unavailable"})
@@ -515,7 +558,8 @@ class LiveAssistant(QObject):
         self._display_status = text
         self._bubble.show_status(self._feedback if self._feedback and text in {"Listening", "Speaking"} else text)
         self._bubble.avatar_state({"Listening": "listen", "Speaking": "talk", "Connecting": "think",
-                                   "Reconnecting": "think", "Working": "think", "Searching": "think"}.get(text, "idle"))
+                                   "Reconnecting": "think", "Working": "think", "Searching": "think",
+                                   "Checking request": "think"}.get(text, "idle"))
 
     @Slot()
     def _clear_feedback(self):
@@ -553,18 +597,24 @@ class LiveAssistant(QObject):
             if self._muted:
                 return
             if self._new_turn:
+                self._utterance_at = time.monotonic()
                 self._speech = self._reply = ""
                 self._performed.clear()
                 self._denied.clear()
                 self._window = None
                 self._named_destination = False
-                self._file = None
+                self._plan_rounds = 0
+                self._plan_follow_up = False
+                if time.monotonic() >= self._file_until:
+                    self._file = None
                 self._call_count = 0
                 self._recorded_turn = False
                 self._new_turn = False
             self._speech = self._merge_caption(self._speech, text)
             self._action_at = time.monotonic()
             phrase = desktop.words(self._speech)
+            if phrase in {"no", "no thanks", "cancel"} or phrase.startswith(("no ", "don t ", "do not ")):
+                self._pending_recycle = self._pending_click = self._pending_enter = None
             if phrase in {"hang up", "stop listening", "end the session", "bye poppy"}:
                 self.hang_up()
                 return
@@ -596,9 +646,9 @@ class LiveAssistant(QObject):
         if (self._history is not None and not self._voice_open
                 and self._history.record(self._speech, self._reply, replace=self._recorded_turn)):
             self._recorded_turn = True
-        if not self._provider_activity and not (self._jobs or self._waiting):
+        if not self._provider_activity and not (self._jobs or self._waiting or self._plan):
             self._new_turn = True
-        if self._jobs or self._waiting:
+        if self._jobs or self._waiting or self._plan:
             self._status("Working")
 
     @Slot()
@@ -617,6 +667,8 @@ class LiveAssistant(QObject):
         self._pending_enter = None
         self._enter_until = 0.0
         self._last_scroll = None
+        self._file = None
+        self._file_until = 0.0
         self._interrupted()
         self._focus = self._foreground = self._window = None
 
@@ -646,8 +698,10 @@ class LiveAssistant(QObject):
                 self.hang_up()
                 return
             self._seen.add(identifier)
-            args = arguments(name, raw.get("args", {}), self._tavily)
-            call = Call(identifier, name, args, Event(), time.monotonic() + 3.0)
+            supplied = raw.get("args", {})
+            args = (plan_steps(supplied, self._tavily, self._app_control) if name == "plan_actions"
+                    else arguments(name, supplied, self._tavily))
+            call = Call(identifier, name, args, Event(), time.monotonic() + (6 if name == "plan_actions" else 3))
             if args is None or len(self._waiting) + len(self._jobs) >= 6:
                 self._result(call, {"error": "invalid_or_excess_tool_call", "do_not_retry": True})
             else:
@@ -663,18 +717,31 @@ class LiveAssistant(QObject):
                 job.cancelled.set()
                 self._result(job, {"error": "tool_timed_out", "do_not_retry": not TOOLS[job.name].background})
         foreground_busy = any(not TOOLS[job.name].background for job in self._jobs.values())
+        plan_waiting = any(call.name == "plan_actions" for call in self._waiting.values())
         for identifier, call in list(self._waiting.items()):
             if self._waiting.get(identifier) is not call:
                 continue
+            if call.name == "plan_actions":
+                if not foreground_busy:
+                    self._consider_plan(call, now)
+                elif now >= call.deadline:
+                    self._waiting.pop(identifier)
+                    self._result(call, {"error": "previous_action_busy", "do_not_retry": True})
+                continue
+            is_confirmation = (call.name in {"confirm_click", "confirm_recycle"}
+                               or call.name == "press_enter" and call.args["operation"] == "confirm")
+            if (self._plan_rounds or plan_waiting) and call.name != "end_session" and not is_confirmation:
+                self._waiting.pop(identifier)
+                self._result(call, {"error": "one_plan_per_request", "do_not_retry": True})
+                continue
             if len(self._jobs) >= 3 or foreground_busy and not TOOLS[call.name].background:
                 continue
-            request = call.name, tuple(sorted(call.args.items()))
+            request = step_signature(call.name, call.args)
             if request in self._denied:
                 self._waiting.pop(identifier)
                 self._result(call, {"error": "already_rejected_in_this_turn", "do_not_retry": True})
                 continue
-            allowed = not (self._muted or self._voice_open) and now - self._action_at < 35 and local_permission(
-                call.name, call.args, self._speech, prior_urls=self._pending_urls, prior_file=self._file)
+            allowed = not (self._muted or self._voice_open) and now - self._action_at < 35 and self._allows_call(call)
             if not allowed and now < call.deadline:
                 continue
             self._waiting.pop(identifier)
@@ -710,6 +777,102 @@ class LiveAssistant(QObject):
         else:
             self._waiting_timer.stop()
 
+    def _allows_call(self, call):
+        is_enter = call.name == "press_enter" and call.args["operation"] == "confirm"
+        pending = {"confirm_click": self._pending_click, "confirm_recycle": self._pending_recycle}.get(call.name)
+        if is_enter:
+            pending = self._pending_enter
+        if pending is not None:
+            if self._utterance_at < self._confirmation_at:
+                return False
+            if time.monotonic() < pending[1] and confirmation(self._speech, call.name):
+                return True
+        return local_permission(call.name, call.args, self._speech, prior_urls=self._pending_urls, prior_file=self._file)
+
+    def _consider_plan(self, call, now):
+        may_plan = not self._plan_rounds or self._plan_follow_up
+        if may_plan and (self._muted or self._voice_open or not self._speech
+                         or not 0.22 <= now - self._action_at < 35) and now < call.deadline:
+            return
+        self._waiting.pop(call.id, None)
+        if not may_plan or self._performed:
+            self._result(call, {"error": "one_plan_per_request", "do_not_retry": True})
+            return
+        if self._muted or self._voice_open or not self._speech or now - self._action_at >= 35:
+            self._result(call, {"error": "voice_request_not_heard", "do_not_retry": True})
+            return
+        self._plan_rounds += 1
+        self._plan_follow_up = False
+        self._pending_recycle = self._pending_click = self._pending_enter = None
+        steps = call.args["steps"]
+        self._plan = SpokenPlan(call, self._speech, deque(steps))
+        self._status("Checking request")
+        self._plan_review.start(self._plan_key, self._speech, steps)
+
+    @Slot(object, str)
+    def _reviewed_plan(self, approved, error):
+        plan = self._plan
+        if plan is None or plan.call.cancelled.is_set() or not self._active:
+            return
+        if plan.speech != self._speech:
+            if plan.review_retried or not self._speech or self._voice_open:
+                self._finish_plan("voice_request_changed")
+            else:
+                plan.review_retried = True
+                plan.speech = self._speech
+                self._plan_review.start(self._plan_key, plan.speech, list(plan.steps))
+        elif approved is not True:
+            if error and all(step["tool"] in _PLAN_OFFLINE_CHECKS
+                             and local_permission(step["tool"], step["args"], plan.speech,
+                                                  prior_urls=self._pending_urls, prior_file=self._file)
+                             for step in plan.steps):
+                self._advance_plan(plan)
+            else:
+                self._finish_plan(error or "plan_does_not_match_request")
+        else:
+            self._advance_plan(plan)
+
+    def _advance_plan(self, plan):
+        if plan is not self._plan or plan.current is not None or not self._active or plan.call.cancelled.is_set():
+            return
+        if not plan.steps:
+            self._finish_plan()
+            return
+        step = plan.steps.popleft()
+        name, args = step["tool"], step["args"].copy()
+        if name in {"open_app", "switch_window", "tab_action", "open_page", "open_file"}:
+            plan.editor_target = None
+        if name == "open_file":
+            if self._file is None or time.monotonic() >= self._file_until:
+                self._finish_plan("file_unavailable")
+                return
+            if args["file_id"] == "@last":
+                args["file_id"] = self._file[0]
+        call = Call(uuid4().hex, name, args, Event(), time.monotonic() + 12)
+        plan.current = call
+        self._dispatch(call)
+        self._advance()
+
+    def _finish_plan(self, error="", *, reply=True):
+        plan, self._plan = self._plan, None
+        if plan is None:
+            return
+        self._plan_review.cancel()
+        if plan.current is not None:
+            plan.current.cancelled.set()
+        if reply:
+            result = {"steps": plan.receipts, "steps_remaining": len(plan.steps)}
+            if error:
+                result.update(error=error, do_not_retry=True)
+            elif (self._plan_rounds == 1 and not plan.steps and plan.receipts
+                  and all(step["tool"] in _PLAN_OBSERVATIONS for step in plan.receipts)):
+                self._plan_follow_up = True
+                result["may_continue"] = True
+            if plan.image and not error:
+                self.send_image_response.emit(plan.image, {"id": plan.call.id, "name": plan.call.name, "response": result})
+            else:
+                self._result(plan.call, result)
+
     def _dispatch(self, call):
         name, args = call.name, call.args
         if name == "end_session":
@@ -718,6 +881,9 @@ class LiveAssistant(QObject):
         if name == "look_at_screen":
             self._look_at_screen(call)
             return
+        if name == "find_file":
+            self._file = None
+            self._file_until = 0.0
         if name == "sticky_note":
             note = self._notch._tear_off_sticky_note(args["text"])
             self._result(call, {"verified": True, "saved": True} if note.save_note() else {"error": "note_not_saved"})
@@ -757,7 +923,7 @@ class LiveAssistant(QObject):
         if name == "system_brightness":
             self._set_brightness(call)
             return
-        if name in {"act_in_app", "confirm_click", "press_enter", "tab_action"} and not self._app_control:
+        if name in APP_CONTROL and not self._app_control:
             self._result(call, {"error": "app_control_disabled"})
             return
         if name in {"insert_text", "revise_text", "undo_edit"}:
@@ -831,12 +997,13 @@ class LiveAssistant(QObject):
         if name in {"open_app", "switch_window"}:
             self._named_destination = True
         if (name in {"insert_text", "revise_text", "undo_edit"} and window is None
-                and (self._named_destination or needs_opened_editor(self._speech))):
+                and (self._named_destination or self._plan is None and needs_opened_editor(self._speech))):
             self._jobs.pop(call.id)
             self._result(call, {"error": "requested_destination_not_focused"})
             return
         research = self._research
         urls = set(self._pending_urls)
+        required_editor = self._plan.editor_target if self._plan is not None else None
         started = time.monotonic()
 
         def run():
@@ -844,8 +1011,9 @@ class LiveAssistant(QObject):
 
             pythoncom.CoInitialize()
             try:
-                result, local = self._run_tool(call, foreground, focus, window, edit, file, research, urls, recycle_target,
-                                               click_target=click_target)
+                result, local = self._run_tool(
+                    call, foreground, focus, window, edit, file, research, urls, recycle_target,
+                    click_target=click_target, **({"required_editor": required_editor} if required_editor else {}))
             except Exception as error:
                 result, local = {"error": request_failure(error)}, None
                 _LOG.debug("Live tool %s failed (%s)", name, type(error).__name__)
@@ -878,7 +1046,8 @@ class LiveAssistant(QObject):
                       "actual_percent": value}
         self._complete(call, result, None)
 
-    def _run_tool(self, call, foreground, focus, window, last_edit, file, research, urls, recycle_target, *, click_target=None):
+    def _run_tool(self, call, foreground, focus, window, last_edit, file, research, urls, recycle_target, *,
+                  click_target=None, required_editor=None):
         name, args, cancel = call.name, call.args, call.cancelled
         if cancel.is_set():
             return {"error": "cancelled"}, None
@@ -889,11 +1058,17 @@ class LiveAssistant(QObject):
         if name == "system_volume":
             operation = args["operation"]
             if args.get("app"):
-                level = int(args["level"]) if operation == "set" else None
+                level = int(args["level"]) if operation in {"set", "adjust"} else None
                 return apply_app_volume(args["app"], operation, level, cancel), None
             audio = self._notch.audio_ctrl
             if cancel.is_set():
                 return {"error": "cancelled"}, None
+            if operation == "adjust":
+                current = audio.read_volume()
+                if current is None or cancel.is_set():
+                    return {"error": "volume_unavailable" if current is None else "cancelled"}, None
+                args = {**args, "level": str(max(0, min(100, current[0] + int(args["level"]))))}
+                operation = "set"
             if operation == "set":
                 audio.set_volume(int(args["level"]))
             elif operation in {"mute", "unmute"}:
@@ -912,6 +1087,19 @@ class LiveAssistant(QObject):
         if name == "read_window":
             return desktop.live_accessibility.read_window(window or foreground, args["detail"], cancel), None
         if name == "act_in_app":
+            if args.get("operation") == "focus":
+                target_window = window or foreground
+                result, proof = desktop.live_accessibility.click_control(target_window, args["label"], cancel, focus=True)
+                if not result.get("verified"):
+                    return result, None
+                editor = desktop._focused_editor()
+                if editor is None or editor.window != target_window:
+                    return {"error": "focus_an_editable_field"}, None
+                identity, hwnd = proof
+                same = editor.target[2] == identity if len(editor.target) == 3 else editor.target[1] == hwnd
+                if not same:
+                    return {"error": "control_focus_not_verified"}, None
+                return result, editor.target
             return desktop.live_accessibility.click_control(window or foreground, args["label"], cancel)
         if name == "confirm_click":
             return desktop.live_accessibility.click_control(click_target[0], click_target[1], cancel, approved=click_target)
@@ -964,7 +1152,8 @@ class LiveAssistant(QObject):
             os.startfile(file[1])
             return {"requested_file": file[1].name, "verified": False}, None
         if name in {"insert_text", "revise_text", "undo_edit"}:
-            return desktop.write_editor(name, args.get("text", ""), args.get("expected"), focus, window, last_edit, cancel)
+            return desktop.write_editor(name, args.get("text", ""), args.get("expected"), focus, window, last_edit, cancel,
+                                        **({"required_editor": required_editor} if required_editor else {}))
         return {"error": "unsupported_tool"}, None
 
     @Slot(object, object, object)
@@ -980,15 +1169,26 @@ class LiveAssistant(QObject):
                     self._enter_until = time.monotonic() + 90
             elif call.name == "find_file":
                 self._file = local
+                self._file_until = time.monotonic() + 90
             elif call.name == "prepare_recycle":
+                self._pending_click = self._pending_enter = None
+                self._confirmation_at = time.monotonic()
                 self._pending_recycle = local, time.monotonic() + 35
                 self._status("Confirm recycle")
+            elif call.name == "act_in_app" and call.args.get("operation") == "focus":
+                if self._plan is not None and self._plan.current is call:
+                    self._plan.editor_target = local
+                    self._focus = local[:2]
             elif call.name == "act_in_app":
+                self._pending_recycle = self._pending_enter = None
+                self._confirmation_at = time.monotonic()
                 self._pending_click = local, time.monotonic() + 20
                 self._status(f"Confirm click · {local[1][:48]}")
             elif call.name == "press_enter":
+                self._pending_recycle = self._pending_click = None
+                self._confirmation_at = time.monotonic()
                 self._pending_enter = local, time.monotonic() + 25
-                self._status("Say Confirm Enter")
+                self._status("Confirm message")
         if result.get("sources"):
             self._show_sources(result["sources"])
         self._result(call, result)
@@ -1005,6 +1205,19 @@ class LiveAssistant(QObject):
 
     def _result(self, call, result):
         if self._active:
+            plan = self._plan
+            if plan is not None and plan.current is call:
+                plan.current = None
+                plan.receipts.append({"tool": call.name, **result})
+                if result.get("error"):
+                    self._finish_plan(result["error"])
+                elif result.get("confirmation_required"):
+                    self._finish_plan()
+                elif plan.steps and call.name in {"open_app", "switch_window", "open_page", "open_file", "tab_action"} and not result.get("verified"):
+                    self._finish_plan("destination_not_verified")
+                else:
+                    QTimer.singleShot(0, self, lambda: self._advance_plan(plan))
+                return
             feedback = _TOOL_FEEDBACK.get(result.get("error"))
             if feedback and self._bubble is not None:
                 self._feedback = feedback
@@ -1016,13 +1229,17 @@ class LiveAssistant(QObject):
     @Slot(list)
     def _cancel_ids(self, ids):
         for identifier in ids:
+            if self._plan is not None and self._plan.call.id == identifier:
+                self._finish_plan(reply=False)
             call = self._waiting.pop(identifier, None) or self._jobs.get(identifier)
             if call is not None:
                 call.cancelled.set()
 
     def _cancel_all(self, *, reply):
+        plan_step = self._plan.current if self._plan is not None else None
+        self._finish_plan("cancelled", reply=reply)
         for call in (*self._waiting.values(), *self._jobs.values()):
-            if not call.cancelled.is_set():
+            if call is not plan_step and not call.cancelled.is_set():
                 call.cancelled.set()
                 if reply:
                     self._result(call, {"error": "cancelled", "do_not_retry": True})
@@ -1045,6 +1262,7 @@ class LiveAssistant(QObject):
             return
         self._active = False
         self._cancel_all(reply=False)
+        self._plan_key = ""
         if self._picker is not None:
             self._picker.reject()
         self._bubble.hide()
@@ -1067,6 +1285,7 @@ class LiveAssistant(QObject):
             self._bubble.present()
             self._dismiss_status.start()
         self._speech = self._reply = ""
+        self._plan_key = ""
         self._pending_recycle = None
         self._pending_click = None
         self._pending_enter = None

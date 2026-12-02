@@ -171,6 +171,11 @@ def apply_app_volume(name, operation, level, cancel):
     app = matches[0]
     if cancel.is_set():
         return {"error": "cancelled"}
+    if operation == "adjust":
+        if app.mixed:
+            return {"error": "app_audio_levels_differ"}
+        level = max(0, min(100, app.volume + level))
+        operation = "set"
     if operation != "status":
         set_app_volume(output, app.sessions, level=level if operation == "set" else None,
                        muted=(operation == "mute") if operation in {"mute", "unmute"} else None)

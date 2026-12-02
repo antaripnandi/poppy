@@ -550,13 +550,17 @@ def _replace_accessible(editor, start, end, text, before, cancel):
     return sent == 2
 
 
-def write_editor(kind, text, expected, focus_at_speech, authorized_window, last, cancel):
+def write_editor(kind, text, expected, focus_at_speech, authorized_window, last, cancel, *, required_editor=None):
     editor = _focused_editor()
     window = foreground_window()
+    if required_editor is not None and (editor is None or editor.target != required_editor):
+        return {"error": "editor_changed"}, None
     voice_window = focus_at_speech[0] if focus_at_speech else None
     discord = (kind == "insert_text" and window and (window == authorized_window or window[0] == voice_window)
                and live_accessibility.discord_window(window))
     if discord and (editor is None or not live_accessibility.is_discord_composer(editor.target)):
+        if required_editor is not None:
+            return {"error": "focus_discord_message_box"}, None
         if not live_accessibility.focus_discord_composer(window, cancel):
             return {"error": "focus_discord_message_box"}, None
         authorized_window = window

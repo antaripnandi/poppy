@@ -258,6 +258,28 @@ def _oleaut():
     return api
 
 
+def _element_runtime_id(element):
+    array = ct.c_void_p()
+    if _uia_method(element, 4, ct.POINTER(ct.c_void_p))(element, ct.byref(array)) < 0 or not array:
+        return None
+    api = _oleaut()
+    try:
+        lower, upper = wt.LONG(), wt.LONG()
+        if (api.SafeArrayGetDim(array) != 1 or api.SafeArrayGetLBound(array, 1, ct.byref(lower)) < 0
+                or api.SafeArrayGetUBound(array, 1, ct.byref(upper)) < 0
+                or not 0 <= upper.value - lower.value < 64):
+            return None
+        identity = []
+        for index in range(lower.value, upper.value + 1):
+            item = wt.LONG()
+            if api.SafeArrayGetElement(array, ct.byref(wt.LONG(index)), ct.byref(item)) < 0:
+                return None
+            identity.append(item.value)
+        return tuple(identity)
+    finally:
+        api.SafeArrayDestroy(array)
+
+
 def _automation_edit_id(inspect=None):
     from poppy.core.system_features import _windows_com_interface
 
@@ -294,26 +316,8 @@ def _automation_edit_id(inspect=None):
             read_only = bool_property(30046)  # Value.IsReadOnly
             if read_only is True or (control.value == 50030 and read_only is None and not bool_property(30149)):
                 return None
-            array = ct.c_void_p()
-            if method(vtable, 4, ct.POINTER(ct.c_void_p))(element, ct.byref(array)) < 0 or not array:
-                return None
-            api = _oleaut()
-            try:
-                lower, upper = wt.LONG(), wt.LONG()
-                if (api.SafeArrayGetDim(array) != 1 or api.SafeArrayGetLBound(array, 1, ct.byref(lower)) < 0
-                        or api.SafeArrayGetUBound(array, 1, ct.byref(upper)) < 0
-                        or not 0 <= upper.value - lower.value < 64):
-                    return None
-                identity = []
-                for index in range(lower.value, upper.value + 1):
-                    item = wt.LONG()
-                    if api.SafeArrayGetElement(array, ct.byref(wt.LONG(index)), ct.byref(item)) < 0:
-                        return None
-                    identity.append(item.value)
-                identity = tuple(identity)
-                return (identity, inspect(element)) if inspect else identity
-            finally:
-                api.SafeArrayDestroy(array)
+            identity = _element_runtime_id(element)
+            return (identity, inspect(element)) if identity and inspect else identity
         finally:
             ct.WINFUNCTYPE(wt.ULONG, ct.c_void_p)(vtable[2])(element)
 

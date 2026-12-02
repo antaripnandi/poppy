@@ -459,6 +459,132 @@ def _controller():
     return parent, controller
 
 
+def test_live_plan_runs_in_order_and_stops_at_unverified_target(audit_app, monkeypatch):
+    parent, controller = _controller()
+    controller._app_control = True
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    proposals, actions, responses = [], [], []
+    monkeypatch.setattr(controller._plan_review, "start", lambda _, speech, steps: proposals.append((speech, steps)))
+    monkeypatch.setattr(live_assistant, "Thread", lambda target, **_: SimpleNamespace(start=target))
+    controller.send_response.connect(responses.append)
+    outcomes = [
+        ({"verified": True}, (11, 21)),
+        ({"verified": True}, None),
+        ({"verified": True}, None),
+        ({"requested": True, "verified": False}, None),
+    ]
+
+    def run(call, foreground, focus, window, *_args, **_kwargs):
+        actions.append((call.name, window))
+        return outcomes.pop(0)
+
+    monkeypatch.setattr(controller, "_run_tool", run)
+    speech = "Open Notepad, write hello, then make another new tab."
+    steps = [
+        {"tool": "open_app", "args": {"app": "Notepad"}},
+        {"tool": "insert_text", "args": {"text": "hello"}},
+        {"tool": "tab_action", "args": {"operation": "new", "app": "Notepad"}},
+    ]
+    for identifier in ("first", "second"):
+        controller._caption("You", speech)
+        controller._calls([{"id": identifier, "name": "plan_actions", "args": {"steps": steps}}])
+        assert not controller._plan
+        clock[0] += .25
+        controller._advance()
+        assert proposals[-1] == (speech, steps)
+        controller._plan_review.finished.emit(True, "")
+        event_loop = QEventLoop()
+        QTimer.singleShot(15, event_loop, event_loop.quit)
+        event_loop.exec()
+        controller._new_turn = True
+    assert actions == [
+        ("open_app", None), ("insert_text", (11, 21)), ("tab_action", (11, 21)), ("open_app", None),
+    ]
+    assert [step["tool"] for step in responses[0]["response"]["steps"]] == [step["tool"] for step in steps]
+    assert responses[1]["response"]["error"] == "destination_not_verified"
+    assert responses[1]["response"]["steps_remaining"] == 2
+    controller.hang_up()
+    parent.close()
+
+
+def test_live_plan_cancels_review_and_does_not_use_a_stale_approval(audit_app, monkeypatch):
+    parent, controller = _controller()
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(controller._plan_review, "start", lambda *_: None)
+    dispatched = []
+    monkeypatch.setattr(controller, "_dispatch", dispatched.append)
+    controller._caption("You", "Open YouTube.")
+    controller._calls([{"id": "plan", "name": "plan_actions", "args": {
+        "steps": [{"tool": "open_page", "args": {"url": "https://youtube.com/"}}],
+    }}])
+    clock[0] += .25
+    controller._advance()
+    assert controller._plan and not dispatched
+    controller._voice_activity(True)
+    controller._plan_review.finished.emit(True, "")
+    assert controller._plan is None and not dispatched
+    controller.hang_up()
+    parent.close()
+
+
+def test_live_plan_can_discover_a_control_then_act_without_a_new_voice_turn(audit_app, monkeypatch):
+    parent, controller = _controller()
+    controller._app_control = True
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(controller._plan_review, "start", lambda *_: None)
+    responses, actions = [], []
+    controller.send_response.connect(responses.append)
+
+    def dispatch(call):
+        actions.append(call.name)
+        controller._result(call, {"controls": [{"label": "Preferences"}]} if call.name == "read_window"
+                           else {"requested": True})
+
+    monkeypatch.setattr(controller, "_dispatch", dispatch)
+    controller._caption("You", "Find the button that opens settings and click it.")
+    clock[0] += .25
+
+    def submit(identifier, tool, **args):
+        controller._calls([{"id": identifier, "name": "plan_actions", "args": {
+            "steps": [{"tool": tool, "args": args}],
+        }}])
+        controller._plan_review.finished.emit(True, "")
+        event_loop = QEventLoop()
+        QTimer.singleShot(15, event_loop, event_loop.quit)
+        event_loop.exec()
+
+    submit("inspect", "read_window", detail="controls")
+    assert responses[-1]["response"]["may_continue"]
+    submit("act", "act_in_app", label="Preferences")
+    assert actions == ["read_window", "act_in_app"]
+    assert not responses[-1]["response"].get("may_continue")
+    submit("repeat", "act_in_app", label="Preferences")
+    assert actions == ["read_window", "act_in_app"]
+    assert responses[-1]["response"]["error"] == "one_plan_per_request"
+    controller.hang_up()
+    parent.close()
+
+
+def test_plan_validates_scopes_and_never_includes_a_final_confirmation():
+    def plan(tool, **args):
+        return {"steps": [{"tool": tool, "args": args}]}
+
+    assert tools.plan_steps(plan("act_in_app", label="Search", operation="focus"), False, True)
+    assert not tools.plan_steps(plan("act_in_app", label="Search", operation="focus"), False, False)
+    assert not tools.plan_steps(plan("press_enter", operation="confirm"), False, True)
+    assert not tools.plan_steps(plan("confirm_recycle"), False, True)
+    assert not tools.plan_steps(plan("focus_timer", operation="deleteLater"), False, True)
+    assert not tools.plan_steps(plan("open_page", url="file:///C:/"), False, True)
+    assert not tools.plan_steps(plan("system_volume", operation="adjust", level="-21"), False, True)
+    assert tools.plan_steps(plan("system_volume", operation="set", level=40), False, True)["steps"][0]["args"]["level"] == "40"
+    assert tools.confirmation("Yeah, send it.", "press_enter")
+    assert not tools.confirmation("Yeah, send it.", "confirm_recycle")
+    assert not tools.confirmation("No, don't send it.", "press_enter")
+
+
 def test_screen_tool_captures_once_and_attaches_image_to_its_response(audit_app, monkeypatch):
     parent, controller = _controller()
     controller._foreground = (10, 20)
@@ -657,7 +783,7 @@ def test_enter_confirmation_targets_the_exact_verified_draft(audit_app, monkeypa
 
     request("prepare", "Press Enter", "prepare")
     assert responses[-1]["response"]["confirmation_required"] and not sent
-    request("confirm", "Confirm Enter", "confirm")
+    request("confirm", "Yes, send it.", "confirm")
     assert sent == [(draft.window, desktop.win32con.VK_RETURN, draft.target)]
     request("repeat", "Confirm Enter", "confirm")
     assert len(sent) == 1 and responses[-1]["response"]["error"] == "no_pending_enter"

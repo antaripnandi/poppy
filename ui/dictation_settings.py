@@ -298,7 +298,7 @@ class DictationSettings(QWidget):
         self.voice_editing.setChecked(config.get("voice_editing", True))
         self.actions_shortcut.setChecked(config.get("actions_shortcut", False))
         self.live_assistant.setChecked(config.get("live_assistant", True))
-        self.live_app_control.setChecked(config.get("live_app_control", False))
+        self.live_app_control.setChecked(config.get("live_app_control", True))
         self.live_remember.setChecked(config.get("live_remember", False))
         self.live_headphones.setChecked(config.get("live_headphones", False))
         idle = self.live_idle.findData(config.get("live_idle_minutes", 3))

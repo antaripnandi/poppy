@@ -38,10 +38,11 @@ TOOLS = {
                         "Use detail controls for labels and roles, text for visible document text, or document only "
                         "if asked for the whole document including text below the fold.", (("detail", 8),)),
     "act_in_app": Tool("Click one visible, uniquely named button, link, or menu item in the focused app. "
-                       "Pass its exact spoken label.", (("label", 180),)),
-    "confirm_click": Tool("Confirm the pending click only after the user separately says Confirm click."),
+                       "Use operation focus to focus a named editable control before writing into it.",
+                       (("label", 180), ("operation?", 5))),
+    "confirm_click": Tool("Confirm the pending click after a separate spoken affirmative."),
     "press_enter": Tool("Press Enter in the last verified draft field. Use operation prepare after a direct request "
-                        "to press Enter or send the draft, and confirm only after the user separately says Confirm Enter.",
+                        "to press Enter or send the draft, and confirm only after a separate spoken affirmative.",
                         (("operation", 7),)),
     "tab_action": Tool("Control tabs in the focused browser or tabbed Notepad. Operation is new, next, previous, "
                        "close, or reopen (browser only). Include app when the user names it.", (("operation", 8), ("app?", 80))),
@@ -60,11 +61,11 @@ TOOLS = {
                          (("direction", 6),)),
     "find_file": Tool("Find a file in Downloads or Documents. Supply the spoken name or extension.", (
         ("name", 120), ("folder", 12)), True),
-    "open_file": Tool("Open a file returned by find_file, using its opaque result id.", (("file_id", 32),)),
+    "open_file": Tool("Open a file returned by find_file, using its opaque result id. In a plan use @last for the last verified file.", (("file_id", 32),)),
     "prepare_recycle": Tool("Find one exactly named file in Desktop, Downloads, Documents, Pictures, Music, or Videos "
                             "for recycling. Ask for the file name and folder if unknown. Does not delete yet.",
                             (("name", 255), ("folder", 12))),
-    "confirm_recycle": Tool("Recycle the pending file after the user separately says confirm recycle."),
+    "confirm_recycle": Tool("Recycle the pending file after a separate spoken affirmative."),
     "insert_text": Tool("Write text into the verified ordinary editor. Use a real newline for new lines.", (("text", 4000),)),
     "revise_text": Tool("Edit or delete text in the focused editor. Use the exact text, @selection for highlighted text, "
                         "@sentence for the sentence at the caret, or @last for the last verified insertion. "
@@ -74,9 +75,9 @@ TOOLS = {
     "poppy_tab": Tool("Show a tab inside Poppy.", (("tab", 32),)),
     "focus_timer": Tool("Read or control Poppy's focus timer. Operation is status, start, pause, resume, reset, or skip.", (
         ("operation", 10),)),
-    "system_volume": Tool("Read, set, mute, or unmute Windows output volume. Include app if the user named an app, "
-                          "otherwise use the master volume. Operation is status, set, mute, or unmute. For set, "
-                          "give the exact percentage the user said as an integer string.",
+    "system_volume": Tool("Read, set, adjust, mute, or unmute Windows output volume. Include app if the user named "
+                          "an app, otherwise use the master volume. For set, level is an absolute percentage. "
+                          "For adjust, level is a signed change in percentage points, defaulting to +5 or -5 for a little.",
                           (("operation", 6), ("level?", 3), ("app?", 80))),
     "system_brightness": Tool("Set Windows display brightness to the exact percentage the user says, as an integer string.",
                               (("level", 3),)),
@@ -93,12 +94,33 @@ TOOLS = {
 
 
 _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
+                ("act_in_app", "operation"): ["click", "focus"],
                 ("read_window", "detail"): ["controls", "text", "document"],
                 ("press_enter", "operation"): ["prepare", "confirm"],
-                ("tab_action", "operation"): ["new", "next", "previous", "close", "reopen"]}
+                ("tab_action", "operation"): ["new", "next", "previous", "close", "reopen"],
+                ("focus_timer", "operation"): ["status", "start", "pause", "resume", "reset", "skip"],
+                ("system_volume", "operation"): ["status", "set", "adjust", "mute", "unmute"],
+                ("media_playback", "operation"): ["status", "play", "pause", "next", "previous"],
+                ("move_pointer", "direction"): ["left", "right", "up", "down", "center"],
+                ("scroll_window", "direction"): ["up", "down", "same"]}
+APP_CONTROL = frozenset({"act_in_app", "confirm_click", "press_enter", "tab_action"})
+CONFIRM_TOOLS = frozenset({"confirm_click", "confirm_recycle"})
+PLAN_MAX_STEPS = 8
 
 
-def declarations(tavily, *, app_control=False):
+def available_tools(tavily, app_control):
+    return {name: tool for name, tool in TOOLS.items()
+            if (tavily or name not in {"search_web", "extract_page"})
+            and (app_control or name not in APP_CONTROL)}
+
+
+def declarations(tavily, *, app_control=False, planned_only=False):
+    available = available_tools(tavily, app_control)
+    names = [name for name in available if name not in CONFIRM_TOOLS | {"end_session"}]
+    fields = {field.rstrip("?") for name in names for field, _ in available[name].fields}
+    direct = CONFIRM_TOOLS | {"press_enter", "end_session", "get_weather", "search_web", "extract_page"}
+    catalog = " ".join(f"{name}({', '.join(field for field, _ in available[name].fields)}). "
+                       f"{available[name].description}" for name in names) if planned_only else ""
     return [{
         "name": name,
         "description": tool.description,
@@ -108,14 +130,25 @@ def declarations(tavily, *, app_control=False):
                            else {"type": "STRING"}) for field, _ in tool.fields},
                        "required": [field for field, _ in tool.fields if not field.endswith("?")]},
         **({"behavior": "NON_BLOCKING"} if tool.background else {}),
-    } for name, tool in TOOLS.items()
-        if (tavily or name not in {"search_web", "extract_page"})
-        and (app_control or name not in {"act_in_app", "confirm_click", "press_enter", "tab_action"})]
+    } for name, tool in available.items() if not planned_only or name in direct] + [{
+        "name": "plan_actions",
+        "description": "Propose an ordered plan for the current spoken request before executing. Use only the arguments "
+                       "for each named tool. This runs the plan once. Never include a final confirmation. " + catalog,
+        "parameters": {"type": "OBJECT", "properties": {"steps": {
+            "type": "ARRAY", "minItems": 1, "maxItems": PLAN_MAX_STEPS, "items": {"type": "OBJECT", "properties": {
+                "tool": {"type": "STRING", "enum": names},
+                "args": {"type": "OBJECT", "properties": {field: {"type": "STRING"} for field in sorted(fields)}},
+            }, "required": ["tool", "args"]},
+        }}, "required": ["steps"]},
+    }]
 
 
 def arguments(name, supplied, tavily):
     if name not in TOOLS or not isinstance(supplied, dict) or (not tavily and name in {"search_web", "extract_page"}):
         return None
+    if name in {"system_volume", "system_brightness"} and type(supplied.get("level")) is int:
+        level = supplied["level"]
+        supplied = {**supplied, "level": f"{level:+d}" if supplied.get("operation") == "adjust" else str(level)}
     allowed = {field.rstrip("?"): limit for field, limit in TOOLS[name].fields}
     if (set(supplied) - set(allowed)
             or any(field not in supplied for field, _ in TOOLS[name].fields if not field.endswith("?"))
@@ -123,9 +156,46 @@ def arguments(name, supplied, tavily):
                    or any(0xd800 <= ord(ch) <= 0xdfff for ch in value) for field, value in supplied.items())):
         return None
     result = {field: value if field == "text" else value.strip() for field, value in supplied.items()}
-    if any(not value for field, value in result.items() if field != "text") or (name == "insert_text" and not result["text"]):
+    if (any(not value for field, value in result.items() if field != "text")
+            or (name == "insert_text" and not result["text"])
+            or any(result[field] not in options for (tool, field), options in _ENUM_FIELDS.items()
+                   if tool == name and field in result)):
         return None
+    if name == "system_volume" and result["operation"] == "adjust":
+        if not re.fullmatch(r"[+-](?:[1-9]|1[0-9]|20)", result.get("level", "")):
+            return None
+    if name == "system_brightness" or (name == "system_volume" and result["operation"] == "set"):
+        if not re.fullmatch(r"(?:[0-9]{1,2}|100)", result.get("level", "")):
+            return None
     return result
+
+
+def plan_steps(supplied, tavily, app_control):
+    if not isinstance(supplied, dict) or set(supplied) != {"steps"}:
+        return None
+    steps = supplied["steps"]
+    if not isinstance(steps, list) or not 1 <= len(steps) <= PLAN_MAX_STEPS:
+        return None
+    available = available_tools(tavily, app_control)
+    result = []
+    capture = False
+    for step in steps:
+        if not isinstance(step, dict) or set(step) != {"tool", "args"} or not isinstance(step["tool"], str):
+            return None
+        name = step["tool"]
+        if name not in available or name in CONFIRM_TOOLS | {"end_session"}:
+            return None
+        args = arguments(name, step["args"], tavily)
+        if args is None or (name == "press_enter" and args["operation"] != "prepare"):
+            return None
+        if name == "open_page" and not public_url(args["url"]):
+            return None
+        if name == "look_at_screen":
+            if capture:
+                return None
+            capture = True
+        result.append({"tool": name, "args": args})
+    return {"steps": result}
 
 
 def public_url(value):
@@ -199,6 +269,18 @@ def command_words(speech):
     return re.sub(r"(?: (?:for me|please|right now|now))+$", "", phrase)
 
 
+def confirmation(speech, tool):
+    """Recognize a standalone affirmative for the one confirmed target."""
+    phrase = command_words(speech)
+    if phrase in {"yes", "yeah", "yep", "sure", "go ahead", "do it", "yes go ahead", "yes do it",
+                  "haan", "han", "haa", "hae", "hyan"} or speech.strip(" .!?,।").casefold() in {"হ্যাঁ", "हाँ", "हां", "হাঁ"}:
+        return True
+    action = re.sub(r"^(?:(?:yes|yeah|yep|sure) |go ahead and )", "", phrase)
+    return action in {"press_enter": {"send it", "press enter", "bhej do", "pathiye dao"},
+                      "confirm_click": {"click it"},
+                      "confirm_recycle": {"recycle it", "move it to the recycle bin"}}.get(tool, ())
+
+
 def local_permission(name, args, speech, *, prior_urls, prior_file):
     """Scope desktop effects to the actual current speech, never page or model text."""
     said = lambda phrases: any(mentioned(word, speech) for word in phrases)
@@ -230,6 +312,8 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return args["detail"] == "text" or (args["detail"] == "document" and said(
             ("whole", "entire", "full", "off screen", "below the fold")))
     if name == "act_in_app":
+        if args.get("operation") == "focus":
+            return False
         label = words(args["label"])
         return bool(label and re.fullmatch(
             rf"(?:click|press|select|tap) (?:on )?(?:the )?{re.escape(label)}(?: (?:button|link|menu item))?",

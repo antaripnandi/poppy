@@ -216,17 +216,18 @@ def _find_named_control(window, label, cancel, collect):
     return (True, "") if foreground_window() == window and not cancel.is_set() else (False, "focus_changed")
 
 
-def click_control(window, label, cancel, *, approved=None):
-    """Invoke one visible, uniquely named Windows accessibility control."""
+def click_control(window, label, cancel, *, approved=None, focus=False):
+    """Invoke a uniquely named control or focus a verified editable field."""
     matches = []
     normalize = lambda value: " ".join(re.findall(r"[^\W_]+", value.casefold()))
     key = normalize(label)
     if not key:
         return {"error": "control_name_required"}, None
     method = native._uia_method
+    roles = {"edit", "document"} if focus else _CLICK_ROLES
 
     def collect(element, item):
-        if item["role"] in _CLICK_ROLES and item["enabled"] and normalize(item["label"]) == key:
+        if item["role"] in roles and item["enabled"] and normalize(item["label"]) == key:
             element = ct.c_void_p(element.value)
             method(element, 1)(element)
             matches.append((element, item))
@@ -247,11 +248,22 @@ def click_control(window, label, cancel, *, approved=None):
         evidence = window, item["label"], item["role"], tuple(item["bounds"])
         if approved is not None and evidence != approved:
             return {"error": "control_changed"}, None
-        if approved is None and _RISKY_CLICK.search(normalize(item["label"])):
+        if not focus and approved is None and _RISKY_CLICK.search(normalize(item["label"])):
             return {"confirmation_required": True, "label": item["label"]}, evidence
         current, _ = _control_details(element)
         if current != item or foreground_window() != window or cancel.is_set():
             return {"error": "control_changed"}, None
+        if focus:
+            identity = native._element_runtime_id(element)
+            hwnd = wt.HWND()
+            method(element, 36, ct.POINTER(wt.HWND))(element, ct.byref(hwnd))
+            focused = wt.BOOL()
+            if (not (identity or hwnd.value) or cancel.is_set() or foreground_window() != window
+                    or method(element, 3)(element) < 0
+                    or method(element, 26, ct.POINTER(wt.BOOL))(element, ct.byref(focused)) < 0
+                    or not focused.value or foreground_window() != window or cancel.is_set()):
+                return {"error": "control_focus_not_verified"}, None
+            return {"verified": True, "focused": item["label"]}, (identity, hwnd.value)
         with native._uia_object(element, 14, (ct.c_int, 10000),
                                 (ct.POINTER(GUID), ct.byref(_INVOKE_PATTERN))) as invoke:
             if not invoke or foreground_window() != window or cancel.is_set() or method(invoke, 3)(invoke) < 0:
