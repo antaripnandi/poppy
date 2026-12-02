@@ -790,8 +790,92 @@ def test_enter_confirmation_targets_the_exact_verified_draft(audit_app, monkeypa
 
     moved = desktop.Editor(draft.target, draft.window, draft.title, draft.text, (4, 4))
     monkeypatch.setattr(desktop, "_focused_editor", lambda: moved)
+    assert desktop.enter_after_edit(edit, Event(), confirmed=True)[0] == {"requested": True}
+    changed = desktop.Editor(draft.target, draft.window, draft.title, "another message", (4, 4))
+    monkeypatch.setattr(desktop, "_focused_editor", lambda: changed)
     assert desktop.enter_after_edit(edit, Event(), confirmed=True)[0] == {"error": "draft_or_focus_changed"}
-    assert len(sent) == 1
+    assert len(sent) == 2
+    controller.hang_up()
+    parent.close()
+
+
+def test_enter_follow_up_executes_once_without_reviewing_an_existing_draft(audit_app, monkeypatch):
+    parent, controller = _controller()
+    controller._app_control = True
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    draft = desktop.Editor((10, 11), (10, 20), "Discord", "hello", (5, 5))
+    controller._edit = desktop.Edit(draft, 0, "", "hello", 0, "hello")
+    controller._draft_utterance_at = 99.0
+    controller._enter_until = 125.0
+    responses, sent = [], []
+    controller.send_response.connect(responses.append)
+    monkeypatch.setattr(controller._plan_review, "start", lambda *_: pytest.fail("The explicit follow-up needs no review"))
+    monkeypatch.setattr(live_assistant, "Thread", lambda target, **_: SimpleNamespace(start=target))
+
+    def enter(edit, cancel, *, confirmed):
+        assert confirmed and edit.document == draft
+        sent.append(edit)
+        return {"requested": True}, None
+
+    monkeypatch.setattr(desktop, "enter_after_edit", enter)
+    step = {"tool": "press_enter", "args": {"operation": "prepare"}}
+    controller._caption("You", "Could you press Enter for me?")
+    controller._calls([{"id": "enter", "name": "plan_actions", "args": {"steps": [step]}}])
+    assert not sent
+    clock[0] += .25
+    controller._advance()
+    event_loop = QEventLoop()
+    QTimer.singleShot(25, event_loop, event_loop.quit)
+    event_loop.exec()
+    assert len(sent) == 1 and controller._enter_until == 0.0
+    assert responses[-1]["response"]["steps"] == [{"tool": "press_enter", "requested": True}]
+    assert not tools.explicit_draft_submit("Write hello and press Enter")
+    assert not tools.explicit_draft_submit("Don't press Enter")
+    controller.hang_up()
+    parent.close()
+
+
+def test_existing_text_can_be_targeted_without_a_prior_poppy_edit():
+    text = "Keep this. OLD   NOTE. Leave the rest."
+    doc = desktop.Editor((10, 11), (10, 20), "Notepad", text, (14, 14))
+    assert desktop._change_span(doc, "revise_text", "", "@here", None)[:2] == (11, 22)
+    assert desktop._change_span(doc, "revise_text", "", "old note", None)[:2] == (11, 21)
+    assert desktop._change_span(doc, "revise_text", "", "@document", None)[:2] == (0, len(text))
+    selected = desktop.Editor(doc.target, doc.window, doc.title, doc.text, (0, 9))
+    assert desktop._change_span(selected, "revise_text", "", "@here", None)[:2] == (0, 9)
+    assert desktop._change_span(doc, "revise_text", "", "unrelated words", None) == {"error": "text_not_found"}
+
+
+def test_instruction_question_cannot_authorize_deleting_text(audit_app, monkeypatch):
+    parent, controller = _controller()
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(controller._plan_review, "start", lambda *_: pytest.fail("Advice requests must not be dispatched"))
+    responses = []
+    controller.send_response.connect(responses.append)
+    controller._caption("You", "Poppy, how do I delete this sentence?")
+    controller._calls([{"id": "advice", "name": "plan_actions", "args": {
+        "steps": [{"tool": "revise_text", "args": {"expected": "@here", "text": ""}}],
+    }}])
+    clock[0] += .25
+    controller._advance()
+    assert responses[-1]["response"]["error"] == "plan_does_not_match_request"
+    assert controller._plan is None
+    controller.hang_up()
+    parent.close()
+
+
+def test_idle_live_bubble_hides_without_hanging_up(audit_app):
+    parent, controller = _controller()
+    controller._bubble.present()
+    controller._status("Listening")
+    assert controller._idle_bubble.isActive()
+    controller._park_idle_bubble()
+    assert controller.active and not controller._bubble.isVisible()
+    assert not controller._bubble._following.isActive()
+    controller._speech_started()
+    assert controller._bubble.isVisible()
     controller.hang_up()
     parent.close()
 

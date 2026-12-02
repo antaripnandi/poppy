@@ -41,8 +41,9 @@ TOOLS = {
                        "Use operation focus to focus a named editable control before writing into it.",
                        (("label", 180), ("operation?", 5))),
     "confirm_click": Tool("Confirm the pending click after a separate spoken affirmative."),
-    "press_enter": Tool("Press Enter in the last verified draft field. Use operation prepare after a direct request "
-                        "to press Enter or send the draft, and confirm only after a separate spoken affirmative.",
+    "press_enter": Tool("Press Enter in the last verified draft field. Use prepare for a direct request to press Enter "
+                        "or send the draft. Poppy can execute a separate follow-up request on the existing draft "
+                        "immediately. Use confirm for an affirmative after a pending confirmation.",
                         (("operation", 7),)),
     "tab_action": Tool("Control tabs in the focused browser or tabbed Notepad. Operation is new, next, previous, "
                        "close, or reopen (browser only). Include app when the user names it.", (("operation", 8), ("app?", 80))),
@@ -68,7 +69,9 @@ TOOLS = {
     "confirm_recycle": Tool("Recycle the pending file after a separate spoken affirmative."),
     "insert_text": Tool("Write text into the verified ordinary editor. Use a real newline for new lines.", (("text", 4000),)),
     "revise_text": Tool("Edit or delete text in the focused editor. Use the exact text, @selection for highlighted text, "
-                        "@sentence for the sentence at the caret, or @last for the last verified insertion. "
+                        "@here for 'delete it' in the current editor (selection or sentence at the caret), "
+                        "@sentence for the sentence at the caret, @last for the last verified insertion, "
+                        "or @document only when asked to change the entire contents of this editor. "
                         "Pass an empty text string to delete.", (
         ("expected", 1000), ("text", 4000))),
     "undo_edit": Tool("Reverse the last verified Poppy edit if the document has remained unchanged."),
@@ -294,12 +297,26 @@ def confirmation(speech, tool):
                       "confirm_recycle": {"recycle it", "move it to the recycle bin"}}.get(tool, ())
 
 
+def explicit_draft_submit(speech):
+    return bool(re.fullmatch(
+        r"(?:press|hit) (?:the )?(?:enter|return)(?: key)?(?: to send(?: it| (?:the )?(?:draft|message))?)?"
+        r"|send (?:it|this|that|(?:the|this|that) (?:draft|message))",
+        command_words(speech)))
+
+
+def advice_or_denial(speech):
+    return bool(re.match(
+        r"(?:(?:tell me |show me |explain )?how (?:do|can|would|should) (?:i|we)"
+        r"|what happens if|can (?:i|we)|don t|dont|do not|never|not asking you to)\b",
+        command_words(speech)))
+
+
 def local_permission(name, args, speech, *, prior_urls, prior_file):
     """Scope desktop effects to the actual current speech, never page or model text."""
     said = lambda phrases: any(mentioned(word, speech) for word in phrases)
     if not speech:
         return False
-    if re.match(r"\s*(?:how (?:do|can|would|should) (?:i|we)|what happens if|can (?:i|we))\b", speech.casefold()):
+    if advice_or_denial(speech):
         return name in {"get_weather", "search_web", "extract_page"}
     if re.search(r"\b(?:do not|don't|dont|never|not asking you to)\b", speech.casefold()):
         return name in {"get_weather", "search_web", "extract_page"}
@@ -416,6 +433,9 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
     if name == "revise_text":
         if said(("recycle", "downloads", "file", "folder")) and not said(
                 ("sentence", "word", "paragraph", "line", "text", "selection")):
+            return False
+        if args.get("expected") == "@document" and not said(
+                ("everything", "all text", "all the text", "whole document", "entire document", "clear this document")):
             return False
         return said(_REVISE)
     if name == "undo_edit":

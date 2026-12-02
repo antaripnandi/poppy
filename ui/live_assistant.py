@@ -24,8 +24,8 @@ from poppy.core.live_conversation import LiveConversation
 from poppy.core.live_history import LiveHistory
 from poppy.core.live_plan import LivePlanReview, step_signature
 from poppy.core.live_tools import (
-    APP_CONTROL, TOOLS, Research, arguments, confirmation, declarations, find_file, local_permission, locally_proven_plan,
-    needs_opened_editor, plan_steps, public_url, request_failure, weather,
+    APP_CONTROL, TOOLS, Research, advice_or_denial, arguments, confirmation, declarations, explicit_draft_submit, find_file,
+    local_permission, locally_proven_plan, needs_opened_editor, plan_steps, public_url, request_failure, weather,
 )
 from poppy.core.screen_assistant import live_jpeg, pointer_window, screen_snapshot, send_pointer_action, visible_window_snapshot
 from poppy.core.screentime_manager import _get_idle_seconds
@@ -65,6 +65,10 @@ _TOOL_FEEDBACK = {
     "no_recent_draft": "No recent Poppy draft",
     "no_pending_enter": "No Enter request to confirm",
     "draft_or_focus_changed": "Draft or focus changed",
+    "text_not_found": "That text isn’t in the current editor",
+    "text_not_unique": "That text appears more than once. Select the one to edit.",
+    "place_caret_inside_sentence": "Place the cursor in the sentence to edit",
+    "select_the_text_to_revise": "Select the exact text you want to edit",
     "app_control_disabled": "Allow app control is off",
     "control_not_found": "Named control wasn’t found",
     "control_name_ambiguous": "More than one control matches",
@@ -277,6 +281,8 @@ class LiveBubble(CursorBubble):
         finally:
             self.pinned = False
             menu.deleteLater()
+            if controller.active and controller._display_status == "Listening":
+                controller._idle_bubble.start()
 
 
 class LiveAssistant(QObject):
@@ -305,6 +311,7 @@ class LiveAssistant(QObject):
         self._pending_click = None
         self._pending_enter = None
         self._enter_until = 0.0
+        self._draft_utterance_at = None
         self._app_control = False
         self._last_scroll = None
         self._muted = False
@@ -323,6 +330,8 @@ class LiveAssistant(QObject):
         self._feedback = ""
         self._feedback_timer = QTimer(self, interval=3600, singleShot=True)
         self._feedback_timer.timeout.connect(self._clear_feedback)
+        self._idle_bubble = QTimer(self, interval=2200, singleShot=True)
+        self._idle_bubble.timeout.connect(self._park_idle_bubble)
         self._device_refresh = QTimer(self, interval=180, singleShot=True)
         self._device_refresh.timeout.connect(self._refresh_audio_devices)
         self._dismiss_status = QTimer(self, interval=6000, singleShot=True)
@@ -347,6 +356,7 @@ class LiveAssistant(QObject):
         self._voice_open = False
         self._provider_activity = False
         self._feedback_timer.stop()
+        self._idle_bubble.stop()
         self._feedback = ""
         self._action_at = 0.0
         self._call_count = 0
@@ -364,6 +374,7 @@ class LiveAssistant(QObject):
         self._pending_click = None
         self._pending_enter = None
         self._enter_until = 0.0
+        self._draft_utterance_at = None
         self._app_control = bool(config.get("live_app_control", True))
         self._last_scroll = None
         self._window = self._edit = self._file = None
@@ -561,11 +572,26 @@ class LiveAssistant(QObject):
         self._focus = native._focused_window()
         self._foreground = foreground_window()
 
+    def _park_idle_bubble(self):
+        working = any(not call.cancelled.is_set() for call in self._jobs.values())
+        if self._active and self._bubble is not None and not (self._voice_open or working or self._waiting
+                                                              or self._plan or self._bubble.pinned or self._picker):
+            self._bubble.hide()
+
     @Slot(str)
     def _status(self, text):
         if self._bubble is None or not self._active:
             return
         self._display_status = text
+        if text == "Listening":
+            if not self._idle_bubble.isActive():
+                self._idle_bubble.start()
+        else:
+            self._idle_bubble.stop()
+            if not self._bubble.isVisible():
+                self._bubble.present()
+            if text.startswith("Confirm "):
+                self._idle_bubble.start()
         self._bubble.show_status(self._feedback if self._feedback and text in {"Listening", "Speaking"} else text)
         self._bubble.avatar_state({"Listening": "listen", "Speaking": "talk", "Connecting": "think",
                                    "Reconnecting": "think", "Working": "think", "Searching": "think",
@@ -580,6 +606,9 @@ class LiveAssistant(QObject):
     @Slot()
     def _speech_started(self):
         if self._active and not self._muted and not self._voice_open:
+            self._idle_bubble.stop()
+            if self._bubble is not None and not self._bubble.isVisible() and self._picker is None:
+                self._bubble.present()
             self._capture_focus()
 
     @Slot(bool)
@@ -590,6 +619,9 @@ class LiveAssistant(QObject):
                 return
             self._voice_open = speaking
             if speaking:
+                self._idle_bubble.stop()
+                if not self._bubble.isVisible() and self._picker is None:
+                    self._bubble.present()
                 self._feedback_timer.stop()
                 self._clear_feedback()
                 self._capture_focus()
@@ -660,6 +692,9 @@ class LiveAssistant(QObject):
             self._new_turn = True
         if self._jobs or self._waiting or self._plan:
             self._status("Working")
+        elif self._display_status == "Listening":
+            if not self._idle_bubble.isActive():
+                self._idle_bubble.start()
 
     @Slot()
     def _interrupted(self):
@@ -789,6 +824,8 @@ class LiveAssistant(QObject):
 
     def _allows_call(self, call):
         is_enter = call.name == "press_enter" and call.args["operation"] == "confirm"
+        if call.name == "press_enter" and self._explicit_enter(settle=False):
+            return self._explicit_enter()
         pending = {"confirm_click": self._pending_click, "confirm_recycle": self._pending_recycle}.get(call.name)
         if is_enter:
             pending = self._pending_enter
@@ -798,6 +835,12 @@ class LiveAssistant(QObject):
             if time.monotonic() < pending[1] and confirmation(self._speech, call.name):
                 return True
         return local_permission(call.name, call.args, self._speech, prior_urls=self._pending_urls, prior_file=self._file)
+
+    def _explicit_enter(self, *, settle=True):
+        now = time.monotonic()
+        return (self._draft_utterance_at is not None and self._draft_utterance_at < self._utterance_at
+                and self._edit is not None and now < self._enter_until and (not settle or now - self._action_at >= 0.22)
+                and explicit_draft_submit(self._speech))
 
     def _consider_plan(self, call, now):
         may_plan = not self._plan_rounds or self._plan_follow_up
@@ -811,12 +854,16 @@ class LiveAssistant(QObject):
         if self._muted or self._voice_open or not self._speech or now - self._action_at >= 35:
             self._result(call, {"error": "voice_request_not_heard", "do_not_retry": True})
             return
+        steps = call.args["steps"]
+        if advice_or_denial(self._speech) and any(step["tool"] not in _PLAN_OBSERVATIONS for step in steps):
+            self._result(call, {"error": "plan_does_not_match_request", "do_not_retry": True})
+            return
         self._plan_rounds += 1
         self._plan_follow_up = False
         self._pending_recycle = self._pending_click = self._pending_enter = None
-        steps = call.args["steps"]
         plan = self._plan = SpokenPlan(call, self._speech, deque(steps))
-        if locally_proven_plan(self._speech, steps):
+        if (locally_proven_plan(self._speech, steps)
+                or len(steps) == 1 and steps[0]["tool"] == "press_enter" and self._explicit_enter()):
             QTimer.singleShot(0, self, lambda: self._advance_plan(plan))
             return
         self._status("Checking request")
@@ -950,7 +997,10 @@ class LiveAssistant(QObject):
             pending, self._pending_enter = self._pending_enter, None
             self._pending_click = None
             now = time.monotonic()
-            if args["operation"] == "confirm":
+            if self._explicit_enter():
+                call.args = {**args, "operation": "confirm"}
+                self._enter_until = 0.0
+            elif args["operation"] == "confirm":
                 if pending is None or now >= pending[1] or pending[0] is not self._edit:
                     self._result(call, {"error": "no_pending_enter"})
                     return
@@ -1184,6 +1234,7 @@ class LiveAssistant(QObject):
             elif call.name in {"insert_text", "revise_text", "undo_edit"}:
                 self._edit = local if call.name != "undo_edit" else None
                 if self._edit is not None and self._edit.after.strip():
+                    self._draft_utterance_at = self._utterance_at
                     self._enter_until = time.monotonic() + 90
             elif call.name == "find_file":
                 self._file = local
@@ -1243,6 +1294,9 @@ class LiveAssistant(QObject):
                 self._feedback = feedback
                 self._feedback_timer.start()
                 self._bubble.show_status(feedback)
+            if (self._display_status in {"Working", "Checking request", "Searching"}
+                    and not self._plan and not any(not job.cancelled.is_set() for job in self._jobs.values())):
+                self._status("Listening")
             response = {"id": call.id, "name": call.name, "response": result}
             self.send_response.emit(response)
 
@@ -1276,6 +1330,7 @@ class LiveAssistant(QObject):
         self._device_refresh.stop()
         self._feedback_timer.stop()
         self._dismiss_status.stop()
+        self._idle_bubble.stop()
         if not self._active:
             if self._bubble:
                 self._bubble.hide()
@@ -1292,6 +1347,7 @@ class LiveAssistant(QObject):
     @Slot(str)
     def _worker_finished(self, message):
         self._feedback_timer.stop()
+        self._idle_bubble.stop()
         self._feedback = ""
         if self._active:
             self._device_refresh.stop()

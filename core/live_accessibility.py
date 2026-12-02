@@ -18,6 +18,7 @@ from poppy.core.system_features import _windows_com_interface
 _TEXT_PATTERN = GUID.from_buffer_copy(UUID("32eba289-3583-42c9-9c59-3b6d9a1e9b6a").bytes_le)
 _VALUE_PATTERN = GUID.from_buffer_copy(UUID("a94cd8b1-0844-4cd6-9d2d-640537ab39e9").bytes_le)
 _INVOKE_PATTERN = GUID.from_buffer_copy(UUID("fb377fbe-8ea6-46d5-9c73-6499642d3059").bytes_le)
+_SELECTION_ITEM_PATTERN = GUID.from_buffer_copy(UUID("a8efa66a-0fda-421a-9194-38021f3578ea").bytes_le)
 MAX_EDITOR_TEXT = 8192
 _CONTROL_ROLES = {
     50000: "button", 50002: "checkbox", 50003: "combo box", 50004: "edit", 50005: "link",
@@ -166,7 +167,8 @@ def read_window(window, detail, cancel):
     return result
 
 
-_CLICK_ROLES = {"button", "link", "menu item", "split button"}
+_SELECTION_ROLES = {"list item", "radio button", "tab"}
+_CLICK_ROLES = {"button", "link", "menu item", "split button"} | _SELECTION_ROLES
 _RISKY_CLICK = re.compile(
     r"\b(?:apply|allow|accept|approve|authorize|buy|cancel subscription|checkout|confirm|continue|delete|done|"
     r"download|erase|install|log out|ok|pay|post|publish|purchase|remove|reply|reset|run|save|send|"
@@ -266,9 +268,21 @@ def click_control(window, label, cancel, *, approved=None, focus=False):
             return {"verified": True, "focused": item["label"]}, (identity, hwnd.value)
         with native._uia_object(element, 14, (ct.c_int, 10000),
                                 (ct.POINTER(GUID), ct.byref(_INVOKE_PATTERN))) as invoke:
-            if not invoke or foreground_window() != window or cancel.is_set() or method(invoke, 3)(invoke) < 0:
+            if foreground_window() != window or cancel.is_set():
+                return {"error": "control_changed"}, None
+            if invoke:
+                if method(invoke, 3)(invoke) >= 0:
+                    return {"requested": True, "label": item["label"]}, None
                 return {"error": "control_invoke_unavailable"}, None
-        return {"requested": True, "label": item["label"]}, None
+        if item["role"] in _SELECTION_ROLES:
+            with native._uia_object(element, 14, (ct.c_int, 10010),
+                                    (ct.POINTER(GUID), ct.byref(_SELECTION_ITEM_PATTERN))) as selection:
+                if selection and foreground_window() == window and not cancel.is_set() and method(selection, 3)(selection) >= 0:
+                    selected = wt.BOOL()
+                    verified = (method(selection, 6, ct.POINTER(wt.BOOL))(selection, ct.byref(selected)) >= 0
+                                and bool(selected.value))
+                    return {"requested": True, "verified": verified, "label": item["label"]}, None
+        return {"error": "control_invoke_unavailable"}, None
     finally:
         for element, _ in matches:
             method(element, 2)(element)
@@ -320,7 +334,7 @@ def read_editor(target):
     return None
 
 
-def select_text(target, text, cancel):
+def select_text(target, text, cancel, *, whole=False):
     def select(element):
         with native._uia_object(element, 14, (ct.c_int, 10014),
                                 (ct.POINTER(GUID), ct.byref(_TEXT_PATTERN))) as pattern:
@@ -329,6 +343,10 @@ def select_text(target, text, cancel):
             with native._uia_object(pattern, 7) as document:
                 if not document:
                     return False
+                if whole:
+                    return (native._range_text(document, MAX_EDITOR_TEXT + 1) == text
+                            and native._focused_window() == target[:2] and not cancel.is_set()
+                            and native._uia_method(document, 16)(document) >= 0)
                 api = native._oleaut()
                 api.SysAllocString.argtypes = (ct.c_wchar_p,)
                 api.SysAllocString.restype = ct.c_void_p

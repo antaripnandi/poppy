@@ -428,7 +428,13 @@ def enter_after_edit(edit, cancel, *, confirmed):
         return {"error": "draft_window_unavailable"}, None
     if executable in {"windowsterminal.exe", "wt.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "wsl.exe"}:
         return {"error": "enter_unavailable_in_terminal"}, None
-    if _focused_editor() != document or cancel.is_set():
+    current = _focused_editor()
+    if (current is None or current.target != document.target) and (
+            foreground_window() == document.window and win32gui.GetWindowText(document.window[0]) == document.title
+            and live_accessibility.discord_window(document.window) and not cancel.is_set()):
+        if live_accessibility.focus_discord_composer(document.window, cancel):
+            current = _focused_editor()
+    if not current or not _same_document(current, document) or cancel.is_set():
         return {"error": "draft_or_focus_changed"}, None
     if not confirmed:
         return {"confirmation_required": True, "window": document.title[:140]}, edit
@@ -506,6 +512,8 @@ def _sentence_at(text, offset):
 
 
 def _change_span(editor, kind, text, expected, last):
+    if kind == "revise_text" and expected == "@document":
+        return 0, _units(editor.text), text, 0, "", ""
     if editor.selection is None:
         return {"error": "select_where_to_edit"}
     start, end = editor.selection
@@ -516,11 +524,11 @@ def _change_span(editor, kind, text, expected, last):
         return last.offset, last.offset + _units(last.after), last.before, last.offset, "", ""
     if kind == "revise_text":
         selected = _slice_text(editor.text, start, end)
-        if selected and expected in {selected, "@selection", "@sentence"}:
+        if selected and expected in {selected, "@selection", "@sentence", "@here"}:
             pass
         elif expected == "@selection":
             return {"error": "select_the_text_to_revise"}
-        elif expected == "@sentence":
+        elif expected in {"@sentence", "@here"}:
             sentence = _sentence_at(editor.text, start)
             if sentence is None:
                 return {"error": "place_caret_inside_sentence"}
@@ -536,6 +544,13 @@ def _change_span(editor, kind, text, expected, last):
         elif expected and editor.text.count(expected) == 1:
             start = _units(editor.text.split(expected, 1)[0])
             end = start + _units(expected)
+        elif expected and expected.strip() and expected not in editor.text:
+            pattern = r"\s+".join(re.escape(word) for word in expected.split())
+            matches = list(re.finditer(pattern, editor.text, re.IGNORECASE))
+            if len(matches) != 1:
+                return {"error": "text_not_unique" if matches else "text_not_found"}
+            match = matches[0]
+            start, end = (_units(editor.text[:offset]) for offset in match.span())
         else:
             return {"error": "select_the_text_to_revise"}
     return start, end, text, start, "", ""
@@ -544,7 +559,7 @@ def _change_span(editor, kind, text, expected, last):
 def _replace_accessible(editor, start, end, text, before, cancel):
     if (start, end) != editor.selection and (
             not before or editor.text.count(before) != 1 or
-            not live_accessibility.select_text(editor.target, before, cancel)):
+            not live_accessibility.select_text(editor.target, before, cancel, whole=before == editor.text)):
         return False
     current = _focused_editor()
     if not current or not _same_document(current, editor) or current.selection != (start, end) or cancel.is_set():
