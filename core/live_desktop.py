@@ -120,29 +120,43 @@ def open_registered_app(name, cancel):
     if candidates:
         return {"error": "ambiguous_window", "windows": [title[:120] for _, title in candidates[:5]]}, None
     names = app_names(name)
-    entry = next((match for alias in names if (match := shell_app(alias)) is not None), None)
-    if entry is None:
-        entry = next((item for item in AppLauncherIndexer.get_installed_apps()
-                      if words(item["name"]) in names and item["cmd"] != "lock"), None)
-    if entry is None and label == "notepad":
+    entry = None
+    if label == "notepad":
         system_root = os.environ.get("SystemRoot")
         path = Path(system_root) / "System32" / "notepad.exe" if system_root else None
         if path is not None and path.is_file():
             entry = {"name": "Notepad", "cmd": str(path)}
     if entry is None:
+        entry = shell_app(names)
+    if entry is None:
+        entry = next((item for item in AppLauncherIndexer.get_installed_apps()
+                      if words(item["name"]) in names and item["cmd"] != "lock"), None)
+    if entry is None:
         return {"error": "app_not_found", "app": name}, None
     if cancel.is_set():
         return {"error": "cancelled"}, None
+    starting_window = foreground_window()
     launch_app(entry["cmd"])
     opened = None
-    for _ in range(28):
-        if cancel.wait(0.12):
-            return {"error": "cancelled"}, None
+    seen_windows = set()
+    deadline = time.monotonic() + 3
+    while not cancel.is_set() and time.monotonic() < deadline:
         opened = _app_window(_app_windows(label))
         if opened:
             window, _ = opened
-            if foreground_window() == window:
+            active = foreground_window()
+            if active == window:
                 return {"verified": True, "focused": True, "app": entry["name"]}, window
+            if window not in seen_windows:
+                seen_windows.add(window)
+                if (active is None or active == starting_window) and not cancel.is_set() and _activate(window):
+                    return {"verified": True, "focused": True, "app": entry["name"]}, window
+                # Give Windows a short chance to finish activation. A visible
+                # app that stayed in the background should not burn launch time.
+                deadline = min(deadline, time.monotonic() + 0.45)
+        cancel.wait(0.12)
+    if cancel.is_set():
+        return {"error": "cancelled"}, None
     if opened:
         return {"error": "focus_not_verified", "app_open": True, "app": entry["name"]}, None
     return {"error": "launch_requested_unverified", "app": entry["name"]}, None

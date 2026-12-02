@@ -269,6 +269,19 @@ def command_words(speech):
     return re.sub(r"(?: (?:for me|please|right now|now))+$", "", phrase)
 
 
+def locally_proven_plan(speech, steps):
+    """Skip network review only when the spoken command proves the entire plan."""
+    if len(steps) != 1:
+        return False
+    name, args = steps[0]["tool"], steps[0]["args"]
+    if name == "open_app":
+        match = re.fullmatch(r"(?:open(?: up)?|launch|switch to) (?:the )?(.+?)(?: app)?", command_words(speech))
+        return bool(match and match[1] in app_names(args["app"]) and local_permission(
+            name, args, speech, prior_urls=(), prior_file=None))
+    return name == "tab_action" and args["operation"] == "new" and local_permission(
+        name, args, speech, prior_urls=(), prior_file=None)
+
+
 def confirmation(speech, tool):
     """Recognize a standalone affirmative for the one confirmed target."""
     phrase = command_words(speech)

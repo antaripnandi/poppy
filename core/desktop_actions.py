@@ -18,21 +18,27 @@ _BROWSERS = frozenset({"dia.exe", "chrome.exe", "brave.exe", "msedge.exe", "fire
 
 
 def shell_app(name):
-    """Resolve a display name to a registered AppsFolder application."""
+    """Resolve one of the supplied display names in a single AppsFolder scan."""
     from pywintypes import com_error
     from win32com.client import Dispatch
 
+    names = (name,) if isinstance(name, str) else name
+    matches = {alias: [] for alias in names}
     try:
         folder = Dispatch("Shell.Application").NameSpace("shell:AppsFolder")
         if folder is None:
             return None
-        matches = [(item.Name, item.Path) for item in folder.Items()
-                   if item.Name.casefold() == name]
+        for item in folder.Items():
+            label = item.Name
+            matching = matches.get(label.casefold())
+            if matching is not None:
+                matching.append((label, item.Path))
     except com_error:
         return None
-    if len(matches) == 1 and matches[0][1]:
-        label, app_id = matches[0]
-        return {"name": label, "cmd": f"shell:AppsFolder\\{app_id}"}
+    for matching in matches.values():
+        if len(matching) == 1 and matching[0][1]:
+            label, app_id = matching[0]
+            return {"name": label, "cmd": f"shell:AppsFolder\\{app_id}"}
     return None
 
 

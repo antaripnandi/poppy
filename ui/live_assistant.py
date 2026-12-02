@@ -24,8 +24,8 @@ from poppy.core.live_conversation import LiveConversation
 from poppy.core.live_history import LiveHistory
 from poppy.core.live_plan import LivePlanReview, step_signature
 from poppy.core.live_tools import (
-    APP_CONTROL, TOOLS, Research, arguments, confirmation, declarations, find_file, local_permission, needs_opened_editor,
-    plan_steps, public_url, request_failure, weather,
+    APP_CONTROL, TOOLS, Research, arguments, confirmation, declarations, find_file, local_permission, locally_proven_plan,
+    needs_opened_editor, plan_steps, public_url, request_failure, weather,
 )
 from poppy.core.screen_assistant import live_jpeg, pointer_window, screen_snapshot, send_pointer_action, visible_window_snapshot
 from poppy.core.screentime_manager import _get_idle_seconds
@@ -39,6 +39,16 @@ _LOG = logging.getLogger(__name__)
 _PLAN_OBSERVATIONS = frozenset({"look_at_screen", "where_now", "list_windows", "read_window", "list_browser_tabs",
                                "find_file", "get_weather", "search_web", "extract_page", "current_track"})
 _PLAN_OFFLINE_CHECKS = _PLAN_OBSERVATIONS | {"open_app", "switch_window", "tab_action", "switch_browser_tab", "open_page"}
+_ACTION_TIMEOUTS = {
+    "open_app": "Opening the app timed out",
+    "switch_window": "Switching windows timed out",
+    "close_window": "Closing the window timed out",
+    "tab_action": "Changing the tab timed out",
+    "act_in_app": "Finding or using the control timed out",
+    "insert_text": "Writing into the app timed out",
+    "revise_text": "Editing the text timed out",
+    "read_window": "Reading the window timed out",
+}
 _TOOL_FEEDBACK = {
     "voice_request_not_heard": "No usable voice transcript",
     "voice_request_did_not_match_tool": "Command wording wasn’t recognized",
@@ -805,7 +815,10 @@ class LiveAssistant(QObject):
         self._plan_follow_up = False
         self._pending_recycle = self._pending_click = self._pending_enter = None
         steps = call.args["steps"]
-        self._plan = SpokenPlan(call, self._speech, deque(steps))
+        plan = self._plan = SpokenPlan(call, self._speech, deque(steps))
+        if locally_proven_plan(self._speech, steps):
+            QTimer.singleShot(0, self, lambda: self._advance_plan(plan))
+            return
         self._status("Checking request")
         self._plan_review.start(self._plan_key, self._speech, steps)
 
@@ -864,6 +877,8 @@ class LiveAssistant(QObject):
             result = {"steps": plan.receipts, "steps_remaining": len(plan.steps)}
             if error:
                 result.update(error=error, do_not_retry=True)
+                if plan.receipts and plan.receipts[-1].get("error") == error:
+                    result["failed_tool"] = plan.receipts[-1]["tool"]
             elif (self._plan_rounds == 1 and not plan.steps and plan.receipts
                   and all(step["tool"] in _PLAN_OBSERVATIONS for step in plan.receipts)):
                 self._plan_follow_up = True
@@ -1007,10 +1022,12 @@ class LiveAssistant(QObject):
         started = time.monotonic()
 
         def run():
-            import pythoncom
-
-            pythoncom.CoInitialize()
+            initialized = False
             try:
+                import pythoncom
+
+                pythoncom.CoInitialize()
+                initialized = True
                 result, local = self._run_tool(
                     call, foreground, focus, window, edit, file, research, urls, recycle_target,
                     click_target=click_target, **({"required_editor": required_editor} if required_editor else {}))
@@ -1018,7 +1035,8 @@ class LiveAssistant(QObject):
                 result, local = {"error": request_failure(error)}, None
                 _LOG.debug("Live tool %s failed (%s)", name, type(error).__name__)
             finally:
-                pythoncom.CoUninitialize()
+                if initialized:
+                    pythoncom.CoUninitialize()
             _LOG.debug("Live tool %s %.0f ms", name, (time.monotonic() - started) * 1000)
             try:
                 self.worked.emit(call, result, local)
@@ -1219,6 +1237,8 @@ class LiveAssistant(QObject):
                     QTimer.singleShot(0, self, lambda: self._advance_plan(plan))
                 return
             feedback = _TOOL_FEEDBACK.get(result.get("error"))
+            if result.get("error") == "tool_timed_out":
+                feedback = _ACTION_TIMEOUTS.get(result.get("failed_tool", call.name), feedback)
             if feedback and self._bubble is not None:
                 self._feedback = feedback
                 self._feedback_timer.start()

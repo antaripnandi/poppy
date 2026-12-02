@@ -858,13 +858,13 @@ def test_new_tab_can_focus_an_explicitly_named_browser(monkeypatch):
     assert sent == [browser]
 
 
-def test_notepad_launch_falls_back_to_windows_binary_and_waits_for_focus(tmp_path, monkeypatch):
+def test_notepad_launch_uses_windows_binary_without_scanning_apps_folder(tmp_path, monkeypatch):
     system32 = tmp_path / "System32"
     system32.mkdir()
     executable = system32 / "notepad.exe"
     executable.touch()
     monkeypatch.setenv("SystemRoot", str(tmp_path))
-    monkeypatch.setattr(desktop, "shell_app", lambda _: None)
+    monkeypatch.setattr(desktop, "shell_app", lambda _: pytest.fail("Notepad should use the Windows binary"))
     monkeypatch.setattr(desktop.AppLauncherIndexer, "get_installed_apps", lambda: [])
     candidates = iter([[], [((10, 20), "Notepad")], [((10, 20), "Notepad")]])
     focus = iter([(10, 99), (10, 99), (10, 99), (10, 20), (10, 20)])
@@ -874,3 +874,15 @@ def test_notepad_launch_falls_back_to_windows_binary_and_waits_for_focus(tmp_pat
     monkeypatch.setattr(desktop, "launch_app", launched.append)
     result, window = desktop.open_registered_app("Notepad", Event())
     assert launched == [str(executable)] and result["focused"] and window == (10, 20)
+
+
+def test_only_unambiguous_opening_plans_can_skip_network_review():
+    launch = {"tool": "open_app", "args": {"app": "Notepad"}}
+    tab = {"tool": "tab_action", "args": {"operation": "new", "app": "Notepad"}}
+    assert tools.locally_proven_plan("Could you open Notepad for me?", [launch])
+    assert tools.locally_proven_plan("Open a new tab in Notepad", [tab])
+    assert not tools.locally_proven_plan("Open Notepad then write hello", [launch])
+    assert not tools.locally_proven_plan("How do I open Notepad?", [launch])
+    assert not tools.locally_proven_plan("Open Notepad tomorrow", [launch])
+    assert not tools.locally_proven_plan("Open Discord", [launch])
+    assert not tools.locally_proven_plan("Open Notepad and then open a new tab", [launch, tab])
