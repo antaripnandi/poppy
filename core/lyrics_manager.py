@@ -132,7 +132,8 @@ class LyricsManager(QObject):
             return
 
         key = self._make_key(title, artist, album, duration)
-        if key == self._current_request_key and self._delivered_key == key:
+        if key == self._current_request_key and (self._delivered_key == key
+                                                 or self._scheduled_request and self._scheduled_request[0] == key):
             return
         self._current_request_key = key
         self._scheduled_request = (key, title, artist, album, duration)

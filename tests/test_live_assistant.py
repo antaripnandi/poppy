@@ -129,15 +129,18 @@ def test_live_bubble_only_shows_its_chip_for_status_or_captions(audit_app):
     parent.close()
 
 
-def test_companion_parks_at_an_edge_for_keyboard_activity(audit_app, monkeypatch):
+def test_companion_stays_by_a_stationary_pointer(audit_app, monkeypatch):
     parent = QWidget()
     bubble = LiveBubble(LiveAssistant(parent, lambda _: None), parent)
-    monkeypatch.setattr(live_assistant, "_get_idle_seconds", lambda: 0.02)
     bounds = QRect(-1000, 0, 1000, 600)
     point = QPoint(-730, 240)
-    assert bubble._perch(point, bounds, 5, True) is None
-    assert bubble._perch(point, bounds, 5.6, False).x() == bounds.left()
-    assert bubble._perch(point, bounds, 5.7, True) is None
+    display = SimpleNamespace(availableGeometry=lambda: bounds)
+    monkeypatch.setattr("poppy.ui.cursor_bubble.QGuiApplication.screenAt", lambda _: display)
+    monkeypatch.setattr("poppy.ui.cursor_bubble.QCursor.pos", lambda: point)
+    expected, _ = bubble._pointer_target(point, bounds.adjusted(8, 8, -8, -8))
+    bubble._follow()
+    bubble._follow()
+    assert bubble.pos() == expected
     parent.close()
 
 
@@ -675,7 +678,7 @@ def test_permission_failure_is_visible_and_repeated_call_fails_immediately(audit
     controller._advance()
     assert responses[-1]["response"] == {"error": "voice_request_did_not_match_tool", "do_not_retry": True}
     controller._status("Speaking")
-    assert controller._bubble.status.text() == "Command wording wasn’t recognized"
+    assert controller._bubble.status.text() == "I couldn’t verify that action from what I heard"
     controller._calls([{**request, "id": "retry"}])
     assert responses[-1]["response"] == {"error": "already_rejected_in_this_turn", "do_not_retry": True}
     controller._voice_activity(True)
@@ -970,3 +973,7 @@ def test_only_unambiguous_opening_plans_can_skip_network_review():
     assert not tools.locally_proven_plan("Open Notepad tomorrow", [launch])
     assert not tools.locally_proven_plan("Open Discord", [launch])
     assert not tools.locally_proven_plan("Open Notepad and then open a new tab", [launch, tab])
+    edit = {"tool": "revise_text", "args": {"expected": "@sentence", "text": ""}}
+    assert tools.locally_proven_plan("Could you delete this sentence?", [edit])
+    assert not tools.locally_proven_plan("How do I delete this sentence?", [edit])
+    assert not tools.locally_proven_plan("Delete it", [edit])

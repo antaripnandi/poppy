@@ -21,6 +21,7 @@ SCOPES = {"user-read-playback-state", "user-modify-playback-state"}
 _API = "https://api.spotify.com/v1/me/player"
 _TOKEN = "https://accounts.spotify.com/api/token"
 _MAX_REPLY = 256 * 1024
+_MIXER_WARM_INTERVAL = 12
 
 
 class SpotifyPlayback(QObject):
@@ -41,6 +42,11 @@ class SpotifyPlayback(QObject):
         self._verifier = ""
         self._auth_exchange = False
         self._closed = False
+        self._mixer_warming = False
+        self._last_volume_read = float("-inf")
+        self._mixer_warm_timer = QTimer(self, interval=_MIXER_WARM_INTERVAL * 1000)
+        self._mixer_warm_timer.timeout.connect(self._poll_warm_mixer)
+        self.changed.connect(self._sync_mixer_warming)
         self._network = QNetworkAccessManager(self)
         self._server = QTcpServer(self)
         self._server.newConnection.connect(self._accept_connection)
@@ -267,7 +273,27 @@ class SpotifyPlayback(QObject):
 
     def refresh(self):
         if not self._closed and self.connected and self._reply is None and not self.connecting and time.time() >= self._blocked_until:
+            self._last_volume_read = time.monotonic()
             self._api("GET", _API, self._received_playback)
+
+    def set_mixer_warming(self, enabled):
+        self._mixer_warming = bool(enabled)
+        self._sync_mixer_warming()
+
+    def _sync_mixer_warming(self):
+        if self._closed or not self._mixer_warming or not self.connected:
+            self._mixer_warm_timer.stop()
+        elif not self._mixer_warm_timer.isActive():
+            self._mixer_warm_timer.start()
+            self.refresh()
+
+    def warm_mixer(self):
+        if self._mixer_warming and time.monotonic() - self._last_volume_read >= 2:
+            self.refresh()
+
+    def _poll_warm_mixer(self):
+        if time.monotonic() - self._last_volume_read >= _MIXER_WARM_INTERVAL - 1:
+            self.refresh()
 
     def _api(self, method, url, callback, retry=True):
         if self._closed or not self.connected or self._reply is not None or self.connecting or time.time() < self._blocked_until:
@@ -313,7 +339,7 @@ class SpotifyPlayback(QObject):
         if status == 403:
             text = "Spotify playback control requires Premium and access to this Developer app."
         elif status in (200, 204) and not self.device:
-            text = "Start playback in Spotify, then reopen the mixer."
+            text = "Start playback in Spotify to use this control."
         elif status == 200:
             text = self.device.get("name", "Spotify playback")
         else:
@@ -357,5 +383,6 @@ class SpotifyPlayback(QObject):
 
     def close(self):
         self._closed = True
+        self._mixer_warm_timer.stop()
         self.cancel_connect(report=False)
         self._cancel_request()

@@ -552,15 +552,18 @@ def test_media_appearance_options_apply_without_losing_players(dashboard_window)
     assert dashboard_window.height() == expanded_height
 
 
-def test_lyrics_are_requested_only_when_opened(dashboard_window, monkeypatch):
+def test_lyrics_prefetch_on_home_and_survive_switching_tabs(dashboard_window, monkeypatch):
     window = dashboard_window
     requests = []
     monkeypatch.setattr(window.lyrics_manager, "request_lyrics", lambda *args: requests.append(args))
     window._switch_to_tab_by_name("Home")
     window._on_media_changed({"title": "Test song", "artist": "Test artist", "album": "Test album", "duration_sec": 180})
-    assert requests == []
-    window._switch_to_tab_by_name("Music")
     assert requests == [("Test song", "Test artist", "Test album", 180)]
+    music = window.tab_music
+    window.lyrics_manager.lyrics_loaded.emit(music._lyrics_track_key, "", [(0.0, "First line")])
+    assert len(music.lyrics_widget._line_buttons) == 1
+    window._switch_to_tab_by_name("Music")
+    assert len(requests) == 1 and len(music.lyrics_widget._line_buttons) == 1
     window.tab_music.btn_lyrics.click()
     window._on_media_changed({"title": "Next song", "artist": "Another artist"})
     assert len(requests) == 1

@@ -2,6 +2,7 @@
 
 import os
 import sys
+from urllib.error import URLError
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,7 @@ def audit_app():
 def isolate_runtime(tmp_path, monkeypatch, audit_app):
     from PySide6.QtCore import QCoreApplication, QEvent, Qt
     from poppy.core.media_manager import MediaManager
+    from poppy.core.lyrics_manager import LyricsManager
     from poppy.core.weather_manager import WeatherManager
     from poppy.core.screenshot_watcher import ScreenshotWatcher
     from poppy.core.system_features import BluetoothManager
@@ -54,11 +56,20 @@ def isolate_runtime(tmp_path, monkeypatch, audit_app):
         autostart_enabled = enable
         return True
 
+    def unavailable_lyrics(*_args, **_kwargs):
+        raise URLError("Use a fixture for lyrics in widget tests")
+
+    def window_lyrics(*args, **kwargs):
+        manager = LyricsManager(*args, **kwargs)
+        monkeypatch.setattr(manager, "_urlopen", unavailable_lyrics)
+        return manager
+
     monkeypatch.setenv("POPPY_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr("poppy.ui.settings_window.get_autostart_state", lambda: autostart_enabled)
     monkeypatch.setattr("poppy.ui.settings_window.set_autostart_state", set_autostart)
     monkeypatch.setattr(MediaManager, "start", lambda self: None)
     monkeypatch.setattr(MediaManager, "_dispatch_command", lambda *args: None)
+    monkeypatch.setattr("poppy.core.window.LyricsManager", window_lyrics)
     monkeypatch.setattr(WeatherManager, "start", lambda self: None)
     monkeypatch.setattr(WeatherManager, "refresh", lambda self: None)
     monkeypatch.setattr(ScreenshotWatcher, "start", lambda self: None)

@@ -28,7 +28,6 @@ from poppy.core.live_tools import (
     local_permission, locally_proven_plan, needs_opened_editor, plan_steps, public_url, request_failure, weather,
 )
 from poppy.core.screen_assistant import live_jpeg, pointer_window, screen_snapshot, send_pointer_action, visible_window_snapshot
-from poppy.core.screentime_manager import _get_idle_seconds
 from poppy.ui.cursor_bubble import CursorBubble, bubble_position
 from poppy.ui.extended_views import clean_clipboard_link
 from poppy.ui.screen_assistant import RegionPicker
@@ -51,7 +50,7 @@ _ACTION_TIMEOUTS = {
 }
 _TOOL_FEEDBACK = {
     "voice_request_not_heard": "No usable voice transcript",
-    "voice_request_did_not_match_tool": "Command wording wasn’t recognized",
+    "voice_request_did_not_match_tool": "I couldn’t verify that action from what I heard",
     "focus_changed": "Window focus changed",
     "focus_not_verified": "Windows didn’t focus the app",
     "app_not_found": "App wasn’t found on this PC",
@@ -76,7 +75,7 @@ _TOOL_FEEDBACK = {
     "control_invoke_unavailable": "Windows couldn’t activate that control",
     "control_focus_not_verified": "Windows didn’t focus that field",
     "tool_timed_out": "The Windows action timed out",
-    "plan_does_not_match_request": "The proposed steps didn’t match your request",
+    "plan_does_not_match_request": "I couldn’t verify the intended action",
     "plan_review_unavailable": "Gemini couldn’t check the task",
     "plan_review_rate_limited": "Gemini’s task checker is rate limited",
     "plan_review_timed_out": "Checking the task timed out",
@@ -113,8 +112,6 @@ class LiveBubble(CursorBubble):
         self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
         self.content.setContentsMargins(0, 0, 0, 0)
         self.content.setSpacing(2)
-        self._last_move_at = self._perch_until = 0.0
-        self._check_input_at = 0.0
         self._captions_enabled = False
         self._chip_open = False
         head = QHBoxLayout()
@@ -231,19 +228,6 @@ class LiveBubble(CursorBubble):
             hit |= QRegion(path.toFillPolygon().toPolygon())
         if hit != self.mask():
             self.setMask(hit)
-
-    def _perch(self, cursor, bounds, now, moving):
-        if moving:
-            self._last_move_at = now
-            self._perch_until = 0.0
-        elif now >= self._check_input_at:
-            self._check_input_at = now + 0.10
-            if now - self._last_move_at > 0.38 and _get_idle_seconds() < 0.15:
-                self._perch_until = now + 1.05
-        if now < self._perch_until:
-            x = bounds.right() + 1 - self.width() if cursor.x() > bounds.center().x() else bounds.left()
-            return QPoint(x, bounds.bottom() + 1 - self.height() - 18)
-        return None
 
     def _pointer_target(self, cursor, bounds):
         target, side = bubble_position(cursor, QSize(self._avatar.width(), self.height()), bounds, self._side)

@@ -292,6 +292,32 @@ def test_oauth_state_pkce_and_encrypted_persistence(audit_app, monkeypatch):
         manager.close()
 
 
+def test_spotify_volume_is_ready_before_mixer_opens(audit_app, monkeypatch):
+    manager = SpotifyPlayback()
+    requests = network_for(manager, monkeypatch)
+    manager.set_mixer_warming(True)
+    assert not requests and not manager._mixer_warm_timer.isActive()
+    authorized(manager)
+    manager.device = {}
+    manager.changed.emit()
+    assert [request.method for request in requests] == [b"GET"]
+    requests[-1].complete(200, playback_state(level=64))
+    manager._poll_warm_mixer()
+    assert len(requests) == 1  # No second poll for the same fresh result.
+
+    monkeypatch.setattr("poppy.ui.app_mixer.read_app_volumes", lambda: (None, []))
+    parent = QWidget()
+    parent.spotify_playback = manager
+    menu = AppMixerMenu(parent)
+    menu.prepare()
+    _, slider, readout, _ = menu._rows[("spotify-playback",)]
+    assert slider.isEnabled() and slider.value() == 64 and readout.text() == "64%"
+    assert all(request.method == b"GET" for request in requests)
+    manager.set_mixer_warming(False)
+    assert not manager._mixer_warm_timer.isActive()
+    manager.close()
+
+
 def test_mixer_reads_without_writes_and_gestures_target_device(audit_app, monkeypatch):
     manager = SpotifyPlayback()
     authorized(manager)

@@ -719,7 +719,7 @@ class DynamicNotchWindow(QWidget):
         self.tab_music.seek_requested.connect(self.media_manager.seek)
         self.tab_music.sound_settings_requested.connect(lambda: self._show_audio_device_dropdown(self.tab_music.btn_output))
         self.tab_music.layout_changed.connect(self._resize_expanded_panel)
-        self.tab_music.btn_lyrics.toggled.connect(self._on_lyrics_visibility_changed)
+        self.tab_music.btn_lyrics.toggled.connect(self._sync_current_lyrics)
         self.tab_stack.addWidget(self.tab_music)
 
         # 2: Calendar Tab
@@ -819,7 +819,6 @@ class DynamicNotchWindow(QWidget):
             return
         self.tab_stack.slide_to_index(self._tab_name_to_stack_idx[tab_name])
         self._last_tab_name = tab_name
-        self._on_lyrics_visibility_changed(tab_name == "Music" and self.tab_music.btn_lyrics.isChecked())
         if tab_name in self._active_tab_names:
             self.tab_strip.set_current_index(self._active_tab_names.index(tab_name), animate=animate, emit_signal=False)
         else:
@@ -848,14 +847,17 @@ class DynamicNotchWindow(QWidget):
             remaining = self.anim.duration() - self.anim.currentTime()
             self._animate_geometry(target, remaining)
 
-    def _on_lyrics_visibility_changed(self, visible):
+    def _sync_current_lyrics(self):
         data = self._current_media
         title = data.get("title", "")
-        detached = self.tab_music.window() is not self
-        showing = self.tab_music.isVisible() and self.tab_music.btn_lyrics.isChecked()
-        if showing and (visible or detached) and title not in ("", "No Media Playing", "Unknown Title"):
-            track = (title, data.get("artist", ""), data.get("album", ""), data.get("duration_sec", 0))
-            self.tab_music.set_lyrics_loading(*track)
+        if title in ("", "No Media Playing", "Unknown Title", "System Audio"):
+            self.lyrics_manager.cancel_request()
+            self.tab_music.set_lyrics_not_found(title if title != "System Audio" else "")
+            return
+        track = (title, data.get("artist", ""), data.get("album", ""), data.get("duration_sec", 0))
+        self.tab_music.set_lyrics_loading(*track)
+        if self.tab_music.btn_lyrics.isChecked() and (
+                "Music" in self._enabled_tab_names or self.tab_music.window() is not self):
             self.lyrics_manager.request_lyrics(*track)
         else:
             self.lyrics_manager.cancel_request()
@@ -1700,7 +1702,8 @@ class DynamicNotchWindow(QWidget):
                 self._floating_windows.remove(float_win)
             if not self._shutting_down:
                 self._resize_expanded_panel()
-                self._on_lyrics_visibility_changed(self.tab_music.isVisible())
+                if view is self.tab_music:
+                    self._sync_current_lyrics()
 
         float_win.finished.connect(restore_view)
         self._fit_floating_window(float_win, center=True)
@@ -1712,7 +1715,8 @@ class DynamicNotchWindow(QWidget):
         float_win.activateWindow()
         self._floating_windows.append(float_win)
         self._resize_expanded_panel()
-        self._on_lyrics_visibility_changed(self.tab_music.isVisible())
+        if view is self.tab_music:
+            self._sync_current_lyrics()
 
     def _fit_floating_window(self, dialog, center=False):
         view = dialog._poppy_view
@@ -1812,13 +1816,9 @@ class DynamicNotchWindow(QWidget):
         if self.state == NotchState.PEEK:
             self._show_peek_timeline()
 
-        # Synchronized & Plain Lyrics (LRCLIB asynchronous fetch)
-        if title and title not in ("No Media Playing", "Unknown Title", ""):
-            self.tab_music.set_lyrics_loading(title, artist, data.get("album", ""), data.get("duration_sec", 0))
-            self._on_lyrics_visibility_changed(self.tab_music.btn_lyrics.isChecked())
-        else:
-            self.lyrics_manager.cancel_request()
-            self.tab_music.set_lyrics_not_found(title)
+        self._sync_current_lyrics()
+        if available and "spotify" in (data.get("source_app", "") or data.get("display_name", "")).casefold():
+            self.spotify_playback.warm_mixer()
 
         artwork = self.tab_music._artwork_pixmap
         if artwork.isNull():
@@ -1923,6 +1923,10 @@ class DynamicNotchWindow(QWidget):
             self.coll_thumb.setPixmap(self.tab_music._rounded_art(artwork, size, max(3, round(size * 0.24))))
 
     def _on_media_timeline(self, position, duration, playing):
+        if self._has_media and duration > 0 and not self._current_media.get("duration_sec"):
+            # Some Windows players supply the length after the track metadata.
+            self._current_media["duration_sec"] = duration
+            self._sync_current_lyrics()
         self.tab_music.update_timeline(position, duration, playing)
         self._peek_timeline = (position, duration)
         if self.state == NotchState.PEEK:
@@ -2346,6 +2350,7 @@ class DynamicNotchWindow(QWidget):
 
         if hasattr(self, "lyrics_manager"):
             self.lyrics_manager.update_config(self.config)
+            self._sync_current_lyrics()
 
         pomo = self.config.get("pomodoro", {})
         if pomo:
@@ -2376,6 +2381,7 @@ class DynamicNotchWindow(QWidget):
         self.dictation.configure(dictation_config)
         self.action_controller.configure(dictation_config if isinstance(dictation_config, dict) else {})
         mixer_enabled = self.config.get("mixer", {}).get("enabled", True)
+        self.spotify_playback.set_mixer_warming(mixer_enabled)
         self.tab_home.btn_app_mixer.setVisible(mixer_enabled)
         self.btn_peek_app_mixer.setVisible(mixer_enabled)
         if not mixer_enabled and self._app_mixer:

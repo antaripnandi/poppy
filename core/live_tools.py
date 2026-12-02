@@ -281,6 +281,13 @@ def locally_proven_plan(speech, steps):
         match = re.fullmatch(r"(?:open(?: up)?|launch|switch to) (?:the )?(.+?)(?: app)?", command_words(speech))
         return bool(match and match[1] in app_names(args["app"]) and local_permission(
             name, args, speech, prior_urls=(), prior_file=None))
+    if name == "revise_text" and args["text"] == "":
+        target = {
+            "@selection": r"(?:the )?(?:selection|(?:selected|highlighted) text)",
+            "@sentence": r"(?:this|the current) sentence",
+            "@here": r"(?:this|the current) sentence",
+        }.get(args["expected"])
+        return bool(target and re.fullmatch(rf"(?:delete|remove|erase|clear) {target}", command_words(speech)))
     return name == "tab_action" and args["operation"] == "new" and local_permission(
         name, args, speech, prior_urls=(), prior_file=None)
 

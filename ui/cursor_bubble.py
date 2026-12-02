@@ -91,9 +91,6 @@ class CursorBubble(QDialog):
         self.layout().activate()
         self.adjustSize()
 
-    def _perch(self, cursor, bounds, now, moving):
-        return None
-
     def _pointer_target(self, cursor, bounds):
         return bubble_position(cursor, self.size(), bounds, self._side)
 
@@ -118,14 +115,11 @@ class CursorBubble(QDialog):
         changed_screen = display != self._cursor_screen
         movement = (cursor - self._last_cursor).manhattanLength() if self._last_cursor is not None else 100
         self._last_cursor = cursor
-        perch = self._perch(cursor, bounds, now, movement > 0)
-        if perch is None and not changed_screen and self.isVisible():
+        if not changed_screen and self.isVisible():
             frame = self.frameGeometry()
             if self.editing or frame.contains(cursor) or (movement <= 8 and frame.adjusted(-14, -9, 14, 9).contains(cursor)):
                 return
         target, side = self._pointer_target(cursor, bounds)
-        if perch is not None:
-            target = perch
         if changed_screen or side != self._side or not self._motion:
             self._position = QPointF(target)
         else:
