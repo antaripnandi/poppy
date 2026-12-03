@@ -222,6 +222,8 @@ def _find_named_control(window, label, cancel, collect):
 
 def _point_at_control(window, element, item, kind, cancel):
     """Use physical coordinates only when UI Automation can verify the hit target."""
+    import win32api
+
     from poppy.core.screen_assistant import pointer_window, send_pointer_action
 
     left, top, right, bottom = item["bounds"]
@@ -238,8 +240,19 @@ def _point_at_control(window, element, item, kind, cancel):
         with native._uia_object(client, 7, (wt.POINT, wt.POINT(x, y))) as hit:
             if not hit or native._element_runtime_id(hit) != identity:
                 return False
-    return (not cancel.is_set() and foreground_window() == window
-            and send_pointer_action(kind, x, y, expected_window=target))
+    if cancel.is_set() or foreground_window() != window or not send_pointer_action(kind, x, y, expected_window=target):
+        return False
+    if kind != "move":
+        return True
+    for _ in range(5):
+        if cancel.is_set():
+            break
+        actual_x, actual_y = win32api.GetCursorPos()
+        if abs(actual_x - x) <= 1 and abs(actual_y - y) <= 1:
+            return foreground_window() == window and pointer_window(actual_x, actual_y) == target
+        if cancel.wait(0.02):
+            break
+    return False
 
 
 def click_control(window, label, cancel, *, approved=None, focus=False, pointer=None):
@@ -284,7 +297,7 @@ def click_control(window, label, cancel, *, approved=None, focus=False, pointer=
         if pointer is not None:
             if not _point_at_control(window, element, item, pointer, cancel):
                 return {"error": "pointer_target_unverified"}, None
-            return {"requested": True, "label": item["label"]}, None
+            return {"verified" if pointer == "move" else "requested": True, "label": item["label"]}, None
         if focus:
             identity = native._element_runtime_id(element)
             hwnd = wt.HWND()

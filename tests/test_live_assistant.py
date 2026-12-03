@@ -217,6 +217,8 @@ def test_risky_windows_click_rechecks_the_control_and_only_invokes_once(monkeypa
 
 
 def test_real_pointer_requires_the_inspected_element_at_the_hit_point(monkeypatch):
+    import win32api
+
     from poppy.core import screen_assistant
 
     window = (10, 20)
@@ -243,9 +245,32 @@ def test_real_pointer_requires_the_inspected_element_at_the_hit_point(monkeypatc
     item = {"bounds": [20, 10, 60, 50]}
     assert uia._point_at_control(window, "control", item, "click", Event())
     assert sent == [(("click", 40, 30), {"expected_window": (10, 99, 20)})]
+    monkeypatch.setattr(win32api, "GetCursorPos", lambda: (40, 30))
+    assert uia._point_at_control(window, "control", item, "move", Event())
+    assert sent[-1] == (("move", 40, 30), {"expected_window": (10, 99, 20)})
     hit_identity[0] = (43,)
     assert not uia._point_at_control(window, "control", item, "click", Event())
-    assert len(sent) == 1
+    assert len(sent) == 2
+
+
+@pytest.mark.parametrize(("direction", "destination"), [
+    ("top-left", (-1920, -200)), ("top-right", (-1, -200)),
+    ("bottom-left", (-1920, 879)), ("bottom-right", (-1, 879)),
+])
+def test_pointer_corner_moves_to_the_full_monitor_edge(monkeypatch, direction, destination):
+    import win32api
+
+    cursor = [(-960, 340)]
+    monkeypatch.setattr(win32api, "GetCursorPos", lambda: cursor[-1])
+    monkeypatch.setattr(win32api, "MonitorFromPoint", lambda *_: 1)
+    monkeypatch.setattr(win32api, "GetMonitorInfo", lambda _: {"Monitor": (-1920, -200, 0, 880)})
+    monkeypatch.setattr(win32api, "GetAsyncKeyState", lambda _: 0)
+    monkeypatch.setattr(win32api, "SetCursorPos", cursor.append)
+    assert desktop.move_pointer(direction, Event())["verified"]
+    assert cursor == [(-960, 340), destination]
+    monkeypatch.setattr(win32api, "GetAsyncKeyState", lambda button: -32768 if button == 1 else 0)
+    assert desktop.move_pointer(direction, Event())["error"] == "pointer_unavailable"
+    assert len(cursor) == 2
 
 
 def test_rapid_reopen_keeps_workers_alive_until_their_own_thread_deletes_them(audit_app, monkeypatch):
@@ -599,6 +624,40 @@ def test_live_plan_can_discover_a_control_then_act_without_a_new_voice_turn(audi
     submit("repeat", "act_in_app", label="Preferences")
     assert actions == ["read_window", "act_in_app"]
     assert responses[-1]["response"]["error"] == "one_plan_per_request"
+    controller.hang_up()
+    parent.close()
+
+
+def test_live_plan_corrects_a_corner_nudge_but_never_substitutes_it_for_the_close_button(audit_app, monkeypatch):
+    parent, controller = _controller()
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(controller._plan_review, "start", lambda *_: None)
+    responses, movements = [], []
+    controller.send_response.connect(responses.append)
+
+    def dispatch(call):
+        movements.append(call.args["direction"])
+        controller._result(call, {"verified": True})
+
+    monkeypatch.setattr(controller, "_dispatch", dispatch)
+    steps = [{"tool": "move_pointer", "args": {"direction": "right"}}]
+    for identifier, speech in (
+        ("corner", "Move this cursor to the top right corner of the screen."),
+        ("control", "Move this cursor to the top right corner of the screen, like at the cross icon in other Codex app."),
+    ):
+        controller._caption("You", speech)
+        clock[0] += .25
+        controller._calls([{"id": identifier, "name": "plan_actions", "args": {"steps": steps}}])
+        controller._plan_review.finished.emit(True, "")
+        event_loop = QEventLoop()
+        QTimer.singleShot(15, event_loop, event_loop.quit)
+        event_loop.exec()
+        controller._new_turn = True
+
+    assert movements == ["top-right"]
+    assert responses[0]["response"]["steps"] == [{"tool": "move_pointer", "verified": True}]
+    assert responses[1]["response"]["error"] == "plan_does_not_match_request"
     controller.hang_up()
     parent.close()
 

@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from poppy.core.actions import browser_address
-from poppy.core.live_desktop import app_names, mentioned, words
+from poppy.core.live_desktop import POINTER_CORNERS, app_names, mentioned, words
 from poppy.core.weather_manager import city_search_results, city_search_url
 
 
@@ -59,8 +59,9 @@ TOOLS = {
     "switch_browser_tab": Tool("Select a unique existing tab in the foreground browser by its title.", (("title", 160),)),
     "scroll_window": Tool("Scroll the window the user is pointing at. Direction is up, down, or same if the user "
                           "asks to scroll more in the previous direction.", (("direction", 4),)),
-    "move_pointer": Tool("Move the mouse cursor without clicking. Direction is left, right, up, down, or center.",
-                         (("direction", 6),)),
+    "move_pointer": Tool("Move the mouse cursor without clicking. Use top-left, top-right, bottom-left, bottom-right, "
+                         "or center for a display destination. Left, right, up, and down are short nudges. "
+                         "Use act_in_app with point for a named control, including the Close button.", (("direction", 12),)),
     "pin_avatar": Tool("Pin Poppy's companion to a corner or let it follow the pointer again.", (("corner", 12),)),
     "find_file": Tool("Find a file in Downloads or Documents. Supply the spoken name or extension.", (
         ("name", 120), ("folder", 12)), True),
@@ -106,7 +107,7 @@ _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
                 ("focus_timer", "operation"): ["status", "start", "pause", "resume", "reset", "skip"],
                 ("system_volume", "operation"): ["status", "set", "adjust", "mute", "unmute"],
                 ("media_playback", "operation"): ["status", "play", "pause", "next", "previous"],
-                ("move_pointer", "direction"): ["left", "right", "up", "down", "center"],
+                ("move_pointer", "direction"): ["left", "right", "up", "down", "center", *POINTER_CORNERS],
                 ("pin_avatar", "corner"): ["top-left", "top-right", "bottom-left", "bottom-right", "follow"],
                 ("scroll_window", "direction"): ["up", "down", "same"]}
 APP_CONTROL = frozenset({"act_in_app", "confirm_click", "press_enter", "tab_action"})
@@ -275,11 +276,33 @@ def command_words(speech):
     return re.sub(r"(?: (?:for me|please|right now|now))+$", "", phrase)
 
 
+_POINTER_CORNER_REQUEST = re.compile(
+    r"(?:move|put) (?:(?:my|the|this) )?(?:mouse(?: cursor)?|pointer|cursor) "
+    r"(?:to |in )?(?:the )?(top|bottom) (left|right)\b(?: corner)?"
+    r"(?: of (?:(?:the|my|this) )?(?:screen|display|monitor))?"
+)
+
+
+def spoken_pointer_corner(speech, *, standalone=False):
+    match = (_POINTER_CORNER_REQUEST.fullmatch if standalone else _POINTER_CORNER_REQUEST.match)(command_words(speech))
+    return "-".join(match.groups()) if match else None
+
+
+def pointer_matches_destination(speech, direction):
+    corner = spoken_pointer_corner(speech)
+    if corner:
+        return direction == corner and not any(mentioned(target, speech) for target in (
+            "cross icon", "x icon", "x button", "close button", "close icon"))
+    return True
+
+
 def locally_proven_plan(speech, steps):
     """Skip network review only when the spoken command proves the entire plan."""
     if len(steps) != 1:
         return False
     name, args = steps[0]["tool"], steps[0]["args"]
+    if name == "move_pointer":
+        return spoken_pointer_corner(speech, standalone=True) == args["direction"]
     if name == "open_app":
         match = re.fullmatch(r"(?:open(?: up)?|launch|switch to) (?:the )?(.+?)(?: app)?", command_words(speech))
         return bool(match and match[1] in app_names(args["app"]) and local_permission(
@@ -419,7 +442,10 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return direction in {"up", "down"} and said(("scroll",)) and mentioned(direction, speech)
     if name == "move_pointer":
         direction = args["direction"]
+        if direction in POINTER_CORNERS:
+            return spoken_pointer_corner(speech, standalone=True) == direction
         return (direction in {"left", "right", "up", "down", "center"}
+                and pointer_matches_destination(speech, direction)
                 and said(("move", "nudge", "put")) and said(("mouse", "pointer", "cursor"))
                 and said(("center", "centre", "middle") if direction == "center" else (direction,)))
     if name == "open_page":

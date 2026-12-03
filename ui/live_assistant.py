@@ -26,7 +26,8 @@ from poppy.core.live_history import LiveHistory
 from poppy.core.live_plan import LivePlanReview, step_signature
 from poppy.core.live_tools import (
     APP_CONTROL, TOOLS, Research, advice_or_denial, arguments, confirmation, declarations, explicit_draft_submit, find_file,
-    local_permission, locally_proven_plan, needs_opened_editor, plan_steps, public_url, request_failure, weather,
+    local_permission, locally_proven_plan, needs_opened_editor, plan_steps, pointer_matches_destination, public_url,
+    request_failure, spoken_pointer_corner, weather,
 )
 from poppy.core.screen_assistant import live_jpeg, pointer_window, screen_snapshot, send_pointer_action, visible_window_snapshot
 from poppy.core.storage import data_path, write_json
@@ -892,6 +893,10 @@ class LiveAssistant(QObject):
             self._result(call, {"error": "voice_request_not_heard", "do_not_retry": True})
             return
         steps = call.args["steps"]
+        if len(steps) == 1 and steps[0]["tool"] == "move_pointer":
+            corner = spoken_pointer_corner(self._speech, standalone=True)
+            if corner:
+                steps = [{"tool": "move_pointer", "args": {"direction": corner}}]
         if advice_or_denial(self._speech) and any(step["tool"] not in _PLAN_OBSERVATIONS for step in steps):
             self._result(call, {"error": "plan_does_not_match_request", "do_not_retry": True})
             return
@@ -958,6 +963,9 @@ class LiveAssistant(QObject):
             return
         step = plan.steps.popleft()
         name, args = step["tool"], step["args"].copy()
+        if name == "move_pointer" and not pointer_matches_destination(plan.speech, args["direction"]):
+            self._finish_plan("plan_does_not_match_request")
+            return
         if self._continuation_window is not None and foreground_window() != self._continuation_window:
             self._finish_plan("continuation_window_changed")
             return

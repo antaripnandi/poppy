@@ -208,6 +208,9 @@ def close_window(name, cancel, *, foreground=None):
             "detail": "The app may be waiting for a save prompt.", "do_not_retry": True}
 
 
+POINTER_CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
+
+
 def move_pointer(direction, cancel):
     import win32api
     from poppy.core.screen_assistant import send_pointer_action
@@ -216,7 +219,10 @@ def move_pointer(direction, cancel):
     monitor = win32api.MonitorFromPoint((start_x, start_y), 2)
     left, top, right, bottom = win32api.GetMonitorInfo(monitor)["Monitor"]
     offset = {"left": (-180, 0), "right": (180, 0), "up": (0, -180), "down": (0, 180)}
-    if direction == "center":
+    if direction in POINTER_CORNERS:
+        vertical, horizontal = direction.split("-")
+        x, y = (left if horizontal == "left" else right - 1), (top if vertical == "top" else bottom - 1)
+    elif direction == "center":
         x, y = (left + right) // 2, (top + bottom) // 2
     elif direction in offset:
         dx, dy = offset[direction]
@@ -224,9 +230,21 @@ def move_pointer(direction, cancel):
         y = max(top, min(bottom - 1, start_y + dy))
     else:
         return {"error": "unknown_pointer_direction"}
-    if cancel.is_set() or not send_pointer_action("move", x, y):
+    if cancel.is_set():
+        return {"error": "pointer_unavailable"}
+    if direction in POINTER_CORNERS:
+        # A monitor corner may be outside any app. Move without synthesizing a click or dragging.
+        if any(win32api.GetAsyncKeyState(button) < 0 for button in (1, 2, 4, 5, 6)):
+            return {"error": "pointer_unavailable"}
+        try:
+            win32api.SetCursorPos((x, y))
+        except WindowsError:
+            return {"error": "pointer_unavailable"}
+    elif not send_pointer_action("move", x, y):
         return {"error": "pointer_unavailable"}
     for _ in range(5):
+        if cancel.is_set():
+            break
         current_x, current_y = win32api.GetCursorPos()
         if abs(current_x - x) <= 1 and abs(current_y - y) <= 1:
             return {"verified": True, "pointer": direction}
