@@ -18,6 +18,9 @@ MODEL = "gemini-3.8-live"
 URL = ("wss://generativelanguage.googleapis.com/ws/"
        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
 _LOG = logging.getLogger(__name__)
+_MICROPHONE_QUEUE_LIMIT = 96_000
+_SEND_QUEUE_LIMIT = 512 * 1024
+_SEND_STALL_SECONDS = 5
 _INSTRUCTION = (
     "You are Poppy, a concise, voice-first Windows assistant. Reply naturally in the user's language. "
     "Understand casual speech, mixed languages and references such as 'it,' 'this page,' or 'back to Gmail'. "
@@ -28,6 +31,7 @@ _INSTRUCTION = (
     "Then click the actual control name from that inspection. "
     "Include another read_window controls step after a navigation click to see the changed UI. "
     "When the result says may_continue, plan the remaining actions in that same window using its new controls. "
+    "When next_step_if_needed is provided, use that inspection if the user still has a pending navigation goal. "
     "For example, open Discord and read its controls, click User Settings and read again, then choose Voice & Video. "
     "Use act_in_app operation point to show a named control with the real mouse. Use pointer_click only when "
     "a real mouse click is requested or a normal control action was unavailable. Never guess a screen coordinate. "
@@ -139,15 +143,16 @@ class LiveConversation(QObject):
         self._output_retry_at = 0.0
         self._handle = ""
         self._retries = 0
+        self._send_blocked_at = None
         self._sent_pcm = self._received_pcm = 0
         self._sample_timer = QTimer(self, interval=20)
         self._sample_timer.timeout.connect(self._sample)
         self._connect_timer = QTimer(self, interval=8000, singleShot=True)
-        self._connect_timer.timeout.connect(self._lost)
+        self._connect_timer.timeout.connect(lambda: self._lost("setup_timeout"))
         self._retry_timer = QTimer(self, singleShot=True)
         self._retry_timer.timeout.connect(self._connect)
         self._go_away = QTimer(self, singleShot=True)
-        self._go_away.timeout.connect(self._lost)
+        self._go_away.timeout.connect(lambda: self._lost("server_rotation"))
 
     @Slot()
     def start(self):
@@ -161,8 +166,8 @@ class LiveConversation(QObject):
         socket = self._socket = QWebSocket(parent=self)
         socket.setMaxAllowedIncomingMessageSize(512 * 1024)
         socket.connected.connect(lambda: self._setup(socket))
-        socket.disconnected.connect(lambda: self._lost() if socket is self._socket else None)
-        socket.errorOccurred.connect(lambda _: self._lost() if socket is self._socket else None)
+        socket.disconnected.connect(lambda: self._lost("disconnected") if socket is self._socket else None)
+        socket.errorOccurred.connect(lambda _: self._lost("socket_error") if socket is self._socket else None)
         socket.textMessageReceived.connect(lambda raw: self._received(socket, raw))
         socket.binaryMessageReceived.connect(lambda raw: self._received(socket, bytes(raw)))
         request = QNetworkRequest(QUrl(URL))
@@ -181,10 +186,15 @@ class LiveConversation(QObject):
         socket = self._socket
         if socket is None:
             return False
-        if socket.bytesToWrite() > 96000 or socket.sendTextMessage(json.dumps(payload, ensure_ascii=False)) <= 0:
-            self._lost()
+        message = json.dumps(payload, ensure_ascii=False)
+        if socket.bytesToWrite() + len(message.encode("utf-8")) > _SEND_QUEUE_LIMIT:
+            self._lost("send_queue_full")
             return False
-        return True
+        if socket.sendTextMessage(message) <= 0:
+            if socket is self._socket:
+                self._lost("send_failed")
+            return False
+        return socket is self._socket
 
     def _received(self, socket, raw):
         if socket is not self._socket:
@@ -195,7 +205,11 @@ class LiveConversation(QObject):
             self._finish("Gemini Live returned an invalid message.")
             return
         if isinstance(event, dict):
-            self._event(event)
+            try:
+                self._event(event)
+            except (AttributeError, TypeError, ValueError) as error:
+                _LOG.warning("Invalid Live event shape (%s)", type(error).__name__)
+                self._finish("Gemini Live returned an invalid message.")
 
     def _event(self, event):
         if "setupComplete" in event:
@@ -210,16 +224,16 @@ class LiveConversation(QObject):
             if not self._muted:
                 self._open_mic()
             self.status.emit(self._listen_status())
-            _LOG.debug("Live ready %.0f ms", (time.monotonic() - self._started) * 1000)
+            _LOG.info("Live ready in %.0f ms", (time.monotonic() - self._started) * 1000)
         if not self._ready:
             return
-        activity = event.get("voiceActivity", {}).get("type")
+        activity = (event.get("voiceActivity") or {}).get("type")
         if activity in {"ACTIVITY_START", "ACTIVITY_END"}:
             started = activity == "ACTIVITY_START"
             if started and self._playing and (self._echo or self._headphones):
                 self._flush_playback()
             self.voice_activity.emit(started)
-        update = event.get("sessionResumptionUpdate", {})
+        update = event.get("sessionResumptionUpdate") or {}
         if update.get("resumable") and update.get("newHandle"):
             self._handle = update["newHandle"]
         if notice := event.get("goAway"):
@@ -230,10 +244,10 @@ class LiveConversation(QObject):
             except (AttributeError, ValueError, OverflowError):
                 delay = 1500
             self._go_away.start(delay)
-        if ids := event.get("toolCallCancellation", {}).get("ids"):
+        if ids := (event.get("toolCallCancellation") or {}).get("ids"):
             self.tools_cancelled.emit(ids)
-        self._content(event.get("serverContent", {}))
-        if calls := event.get("toolCall", {}).get("functionCalls"):
+        self._content(event.get("serverContent") or {})
+        if calls := (event.get("toolCall") or {}).get("functionCalls"):
             self._last_activity = time.monotonic()
             self.tool_calls.emit(calls)
 
@@ -243,13 +257,13 @@ class LiveConversation(QObject):
             self._flush_playback()
             self.interrupted.emit()
         for field, speaker in (("inputTranscription", "You"), ("outputTranscription", "Poppy")):
-            fragment = content.get(field, {}).get("text")
+            fragment = (content.get(field) or {}).get("text")
             if isinstance(fragment, str) and fragment.strip():
                 self._last_activity = time.monotonic()
                 self.caption.emit(speaker, fragment[:2000])
         if not interrupted:
-            for part in content.get("modelTurn", {}).get("parts", ()):
-                data = part.get("inlineData", {})
+            for part in (content.get("modelTurn") or {}).get("parts") or ():
+                data = part.get("inlineData") or {}
                 if data.get("mimeType", "").split(";")[0] == "audio/pcm" and data.get("data"):
                     try:
                         pcm = base64.b64decode(data["data"], validate=True)
@@ -257,14 +271,14 @@ class LiveConversation(QObject):
                         continue
                     if pcm and len(pcm) % 2 == 0:
                         self._queue_audio(pcm)
-        candidates = content.get("groundingMetadata", {}).get("groundingChunks", ())
+        candidates = (content.get("groundingMetadata") or {}).get("groundingChunks") or ()
         links = [item["web"] for item in candidates[:12] if isinstance(item.get("web"), dict)]
         if links:
             self.sources.emit(links)
         if content.get("turnComplete"):
             self.turn_complete.emit()
             if self._go_away.isActive() and not self._playing:
-                self._lost()
+                self._lost("server_rotation")
 
     @Slot(object)
     def respond(self, response):
@@ -409,6 +423,15 @@ class LiveConversation(QObject):
             self._finish("Live session ended at its time limit." if now - self._started >= 20 * 60
                          else "Live session ended after inactivity.")
             return
+        socket = self._socket
+        send_blocked = socket is not None and socket.bytesToWrite() >= _MICROPHONE_QUEUE_LIMIT
+        if not send_blocked:
+            self._send_blocked_at = None
+        elif self._send_blocked_at is None:
+            self._send_blocked_at = now
+        elif now - self._send_blocked_at >= _SEND_STALL_SECONDS:
+            self._lost("send_stalled")
+            return
         if self._playing:
             self._drain_playback()
             if (self._output is not None and not self._playback
@@ -432,7 +455,7 @@ class LiveConversation(QObject):
                 self.input_level.emit(0.0)
                 self._send({"realtimeInput": {"audioStreamEnd": True}})
             return  # Speakers without verified echo cancellation use half-duplex.
-        if not pcm:
+        if not pcm or send_blocked:
             return
         if any(abs(sample) > 550 for sample in memoryview(pcm).cast("h")[::8]):
             if now - self._heard_at > 0.85:
@@ -467,25 +490,29 @@ class LiveConversation(QObject):
                 self._open_mic()
         self.status.emit("Speaking" if self._playing else self._listen_status())
 
-    def _lost(self):
+    def _lost(self, cause):
         if self._closed or self._socket is None:
             return
         code = self._socket.closeCode().value
         reason = self._socket.closeReason().casefold()
+        ready = self._ready
+        _LOG.warning("Live transport %s (close=%d, ready=%s, resume=%s, attempts=%d)",
+                     cause, code, ready, bool(self._handle), self._retries)
         self._disconnect()
         if not self._handle and self._google_search and code == 1011 and "quota" in reason:
+            _LOG.info("Live retrying setup with Google Search disabled after quota rejection")
             self._google_search = False
             self.search_limited.emit()
             self.status.emit("Reconnecting")
             self._retry_timer.start(350)
-        elif self._handle and self._retries < 2 and code not in {1007, 1008} and "quota" not in reason:
+        elif (self._handle or ready) and self._retries < 2 and code not in {1007, 1008} and "quota" not in reason:
             self._retries += 1
             self.connection_reset.emit()
             self.status.emit("Reconnecting")
             self._retry_timer.start(300 * self._retries)
         else:
             self._finish("Gemini Live quota reached. Check the project’s limits." if "quota" in reason else
-                         "Gemini Live disconnected. Start a new session." if self._handle else
+                         "Gemini Live disconnected. Start a new session." if self._handle or ready or self._retries else
                          "Couldn’t connect to Gemini Live. Check the Gemini key, model access, and network.")
 
     @Slot(bytes)
@@ -507,6 +534,7 @@ class LiveConversation(QObject):
 
     def _disconnect(self):
         self._ready = False
+        self._send_blocked_at = None
         self._connect_timer.stop()
         self._go_away.stop()
         self._close_mic()
@@ -528,5 +556,6 @@ class LiveConversation(QObject):
         self._retry_timer.stop()
         self._disconnect()
         self._key = self._handle = ""
+        _LOG.info("Live session ended (%s)", message or "stopped locally")
         self.usage.emit(self._sent_pcm / 32000, self._received_pcm / 48000)
         self.finished.emit(message)

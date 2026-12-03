@@ -21,6 +21,7 @@ if not getattr(sys, "frozen", False):
 
 from poppy.core.window import DynamicNotchWindow
 from poppy.core import APP_VERSION
+from poppy.core.diagnostics import log_shutdown, start_diagnostics
 from poppy.ui.theme import set_widget_style
 from poppy.ui.styles import get_stylesheet, DEFAULT_THEME
 from poppy.core.instance import SingleInstance
@@ -151,6 +152,8 @@ def main():
     except OSError as error:
         QMessageBox.warning(None, "Poppy could not start", str(error))
         return
+    start_diagnostics(APP_VERSION)
+    app.aboutToQuit.connect(log_shutdown)
     app.aboutToQuit.connect(instance.close)
 
     # Load persistent settings

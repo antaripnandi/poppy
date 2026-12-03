@@ -77,6 +77,35 @@ def test_interruption_discards_queued_and_same_message_audio(audit_app, monkeypa
     assert audio == []
 
 
+def test_live_send_queue_keeps_the_connection_and_recovers_from_a_stall(audit_app, monkeypatch):
+    worker = live.LiveConversation("example", [])
+    clock = [100.0]
+    pending = [live._MICROPHONE_QUEUE_LIMIT]
+    sent, resumed = [], []
+    worker._started = worker._last_activity = clock[0]
+    worker._ready = True
+    worker._mic = SimpleNamespace(read=lambda: b"\0\0", close=lambda: None)
+    worker._socket = SimpleNamespace(bytesToWrite=lambda: pending[0], sendTextMessage=lambda message: sent.append(message) or 1,
+                                     closeCode=lambda: SimpleNamespace(value=1000), closeReason=lambda: "",
+                                     abort=lambda: None, deleteLater=lambda: None)
+    worker.connection_reset.connect(lambda: resumed.append(True))
+    monkeypatch.setattr(live.time, "monotonic", lambda: clock[0])
+
+    assert worker.respond({"id": "screen", "response": {"view": "shared"}})
+    worker._sample()
+    assert len(sent) == 1 and worker._ready
+    pending[0] = 0
+    worker._sample()
+    assert len(sent) == 2 and worker._send_blocked_at is None
+
+    pending[0] = live._MICROPHONE_QUEUE_LIMIT
+    worker._sample()
+    clock[0] += live._SEND_STALL_SECONDS
+    worker._sample()
+    assert resumed == [True] and worker._retry_timer.isActive() and not worker._closed
+    worker.stop()
+
+
 def test_device_refresh_keeps_the_session_and_ignores_unchanged_defaults(audit_app, monkeypatch):
     def device(identifier):
         return SimpleNamespace(id=lambda: identifier)
@@ -283,6 +312,8 @@ def test_rapid_reopen_keeps_workers_alive_until_their_own_thread_deletes_them(au
 
     controller.start("example", config, "")
     workers.append(controller._worker)
+    assert controller._worker._google_search
+    controller._search_limited()
     controller.hang_up()
     controller.start("example", config, "")
     assert controller._worker is workers[0]
@@ -303,6 +334,7 @@ def test_rapid_reopen_keeps_workers_alive_until_their_own_thread_deletes_them(au
     monitor.stop()
     controller.close()
     assert len(workers) == 2
+    assert not workers[1]._google_search
     assert all(worker is not None and not isValid(worker) for worker in workers)
     parent.close()
 
@@ -510,7 +542,7 @@ def _controller():
     controller._speech = controller._reply = ""
     controller._new_turn = True
     controller._tavily = False
-    controller._seen, controller._performed = set(), set()
+    controller._seen, controller._performed = {}, set()
     controller._pending_urls = {}
     controller._research = None
     controller._action_at = 0
@@ -700,7 +732,8 @@ def test_live_continues_after_navigation_and_stops_if_focus_changes(audit_app, m
         if call.name == "open_app":
             controller._window = window
             controller._verified_target = call.args
-        current = {"controls": [{"label": next(screens), "enabled": True}]} if call.name == "read_window" else {"verified": True}
+        current = ({"controls": [{"label": next(screens), "enabled": True}]} if call.name == "read_window"
+                   else {"requested": True} if call.name == "act_in_app" else {"verified": True})
         controller._result(call, current)
 
     monkeypatch.setattr(controller, "_dispatch", dispatch)
@@ -720,8 +753,11 @@ def test_live_continues_after_navigation_and_stops_if_focus_changes(audit_app, m
     assert answers[-1]["response"]["may_continue"]
     submit("inspect", [observe])
     assert answers[-1]["response"]["may_continue"]
-    submit("settings", [{"tool": "act_in_app", "args": {"label": "Settings"}}, observe])
+    submit("settings", [{"tool": "act_in_app", "args": {"label": "Settings"}}])
     assert reviewed[-1]["verified_target"] == {"app": "Discord"}
+    assert answers[-1]["response"]["may_continue"] and len(actions) == 3
+    assert answers[-1]["response"]["next_step_if_needed"] == observe
+    submit("updated-controls", [observe])
     assert answers[-1]["response"]["may_continue"] and len(actions) == 4
     focused[0] = (30, 40)
     submit("voice-video", [{"tool": "act_in_app", "args": {"label": "Voice & Video"}}], approve=False)
@@ -844,6 +880,41 @@ def test_canceled_or_unverified_destination_never_writes_to_old_editor(audit_app
     assert job.cancelled.is_set()
     assert controller._window is None
     assert len(responses) == 1
+    controller.hang_up()
+    parent.close()
+
+
+def test_timeout_releases_waiting_request_without_reusing_the_busy_worker(audit_app, monkeypatch):
+    parent, controller = _controller()
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    replies = []
+    controller.send_response.connect(replies.append)
+    busy = Call("running", "read_window", {}, Event(), 101)
+    waiting = Call("waiting", "move_pointer", {"direction": "right"}, Event(), 102)
+    controller._jobs[busy.id] = busy
+    controller._waiting[waiting.id] = waiting
+    clock[0] = 103
+    controller._advance()
+    assert [reply["response"]["error"] for reply in replies] == ["tool_timed_out", "previous_action_busy"]
+    assert not controller._waiting and busy.cancelled.is_set()
+    stale = Call(busy.id, busy.name, {}, Event(), 102)
+    controller._complete(stale, {"verified": True}, None)
+    assert controller._jobs[busy.id] is busy
+    controller._complete(busy, {"verified": True}, None)
+    assert not controller._jobs and len(replies) == 2
+    controller.hang_up()
+    parent.close()
+
+
+def test_live_continues_after_the_recent_call_cache_fills(audit_app, monkeypatch):
+    parent, controller = _controller()
+    monkeypatch.setattr(live_assistant, "_RECENT_CALLS", 2)
+    seen = []
+    monkeypatch.setattr(controller, "_result", lambda call, result: seen.append(call.id))
+    controller._calls([{"id": call_id, "name": "unknown"} for call_id in ("one", "two", "three", "three")])
+    assert controller.active and seen == ["one", "two", "three"]
+    assert list(controller._seen) == ["two", "three"]
     controller.hang_up()
     parent.close()
 

@@ -43,6 +43,10 @@ _PLAN_OBSERVATIONS = frozenset({"look_at_screen", "where_now", "list_windows", "
 _PLAN_OFFLINE_CHECKS = _PLAN_OBSERVATIONS | {"open_app", "switch_window", "tab_action", "switch_browser_tab", "open_page"}
 _MAX_DESKTOP_ROUNDS = 5
 _MAX_PLAN_ACTIONS = 16
+_RECENT_CALLS = 256
+_GOOGLE_SEARCH_COOLDOWN = 300
+_UI_AUTOMATION_TOOLS = frozenset({"read_window", "act_in_app", "confirm_click", "press_enter", "tab_action",
+                                  "list_browser_tabs", "switch_browser_tab", "insert_text", "revise_text", "undo_edit"})
 _AVATAR_CORNERS = {"top-left": "Top left", "top-right": "Top right",
                    "bottom-left": "Bottom left", "bottom-right": "Bottom right"}
 _ACTION_TIMEOUTS = {
@@ -82,6 +86,8 @@ _TOOL_FEEDBACK = {
     "control_invoke_unavailable": "Windows couldn’t activate that control",
     "control_focus_not_verified": "Windows didn’t focus that field",
     "tool_timed_out": "The Windows action timed out",
+    "provider_request_timed_out": "The online service took too long",
+    "previous_action_busy": "Windows is still finishing the previous action",
     "plan_does_not_match_request": "I couldn’t verify the intended action",
     "plan_review_unavailable": "Gemini couldn’t check the task",
     "plan_review_rate_limited": "Gemini’s task checker is rate limited",
@@ -339,6 +345,7 @@ class LiveAssistant(QObject):
         self._active = False
         self._history = None
         self._recorded_turn = False
+        self._google_search_cooldown = None
         self._pending_recycle = None
         self._pending_click = None
         self._pending_enter = None
@@ -419,12 +426,14 @@ class LiveAssistant(QObject):
         self._window = self._edit = self._file = None
         self._named_destination = False
         self._pending_urls = {}
-        self._seen = set()
+        self._seen = {}
         self._performed = set()
         self._denied.clear()
         self._research = Research(tavily) if tavily else None
         self._tavily = bool(tavily)
-        self._google_search_limited = False
+        cooldown = self._google_search_cooldown
+        self._google_search_limited = bool(not tavily and cooldown and cooldown[0] == hash(key)
+                                           and time.monotonic() < cooldown[1])
         headphones = bool(config.get("live_headphones", False))
         if self._bubble is None:
             self._bubble = LiveBubble(self, self._notch)
@@ -444,7 +453,7 @@ class LiveAssistant(QObject):
         self._thread = thread = QThread(self)
         worker = self._worker = LiveConversation(
             key, declarations(tavily, app_control=self._app_control, planned_only=True),
-            headphones=headphones, google_search=not tavily,
+            headphones=headphones, google_search=not (tavily or self._google_search_limited),
             roman=config.get("output_script") == "roman",
             idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3,
             input_id=bytes(self._devices.defaultAudioInput().id()),
@@ -515,6 +524,9 @@ class LiveAssistant(QObject):
 
     @Slot()
     def _search_limited(self):
+        if not self._active:
+            return
+        self._google_search_cooldown = hash(self._plan_key), time.monotonic() + _GOOGLE_SEARCH_COOLDOWN
         self._google_search_limited = True
         self._bubble.setToolTip("Google Search quota reached. Add a Tavily key in Voice typing settings for web search.")
 
@@ -573,7 +585,10 @@ class LiveAssistant(QObject):
         self._bubble.hide()
 
         def capture():
-            if self._jobs.pop(call.id, None) is not call or not self._active or self._thread is not session:
+            if self._jobs.get(call.id) is not call:
+                return
+            del self._jobs[call.id]
+            if not self._active or self._thread is not session:
                 return
             if call.cancelled.is_set():
                 self._bubble.present()
@@ -726,9 +741,10 @@ class LiveAssistant(QObject):
         if (self._history is not None and not self._voice_open
                 and self._history.record(self._speech, self._reply, replace=self._recorded_turn)):
             self._recorded_turn = True
-        if not self._provider_activity and not (self._jobs or self._waiting or self._plan):
+        working = self._plan is not None or self._waiting or any(not job.cancelled.is_set() for job in self._jobs.values())
+        if not self._provider_activity and not working:
             self._new_turn = True
-        if self._jobs or self._waiting or self._plan:
+        if working:
             self._status("Working")
         elif self._display_status == "Listening":
             if not self._idle_bubble.isActive():
@@ -775,12 +791,12 @@ class LiveAssistant(QObject):
                 continue
             identifier, name = raw.get("id"), raw.get("name")
             if (not isinstance(identifier, str) or not 0 < len(identifier) <= 256
-                    or not isinstance(name, str) or identifier in self._seen):
+                    or not isinstance(name, str) or identifier in self._seen or identifier in self._jobs
+                    or identifier in self._waiting or self._plan is not None and identifier == self._plan.call.id):
                 continue
-            if len(self._seen) >= 256:
-                self.hang_up()
-                return
-            self._seen.add(identifier)
+            if len(self._seen) == _RECENT_CALLS:
+                del self._seen[next(iter(self._seen))]
+            self._seen[identifier] = None
             supplied = raw.get("args", {})
             args = (plan_steps(supplied, self._tavily, self._app_control) if name == "plan_actions"
                     else arguments(name, supplied, self._tavily))
@@ -795,10 +811,12 @@ class LiveAssistant(QObject):
         if not self._active:
             return
         now = time.monotonic()
-        for job in self._jobs.values():
+        for job in tuple(self._jobs.values()):
             if now >= job.deadline and not job.cancelled.is_set():
                 job.cancelled.set()
-                self._result(job, {"error": "tool_timed_out", "do_not_retry": not TOOLS[job.name].background})
+                online = job.name in {"search_web", "extract_page", "get_weather"}
+                self._result(job, {"error": "provider_request_timed_out" if online else "tool_timed_out",
+                                   "do_not_retry": not TOOLS[job.name].background})
         foreground_busy = any(not TOOLS[job.name].background for job in self._jobs.values())
         plan_waiting = any(call.name == "plan_actions" for call in self._waiting.values())
         for identifier, call in list(self._waiting.items()):
@@ -818,6 +836,9 @@ class LiveAssistant(QObject):
                 self._result(call, {"error": "one_plan_per_request", "do_not_retry": True})
                 continue
             if len(self._jobs) >= 3 or foreground_busy and not TOOLS[call.name].background:
+                if now >= call.deadline:
+                    del self._waiting[identifier]
+                    self._result(call, {"error": "previous_action_busy", "do_not_retry": True})
                 continue
             request = step_signature(call.name, call.args)
             if request in self._denied:
@@ -1014,14 +1035,19 @@ class LiveAssistant(QObject):
             elif not plan.steps and plan.receipts:
                 last = plan.receipts[-1]
                 target = None
+                needs_inspection = last["tool"] == "act_in_app" and last.get("requested") and self._inspected_controls == set()
                 if last["tool"] == "read_window":
                     target = plan.inspected_window
+                elif needs_inspection:
+                    target = plan.inspected_window or self._continuation_window
                 elif last["tool"] in {"open_app", "switch_window"} and last.get("verified") and not plan.locally_verified:
                     target = self._window
                 if target and self._plan_rounds < _MAX_DESKTOP_ROUNDS and self._turn_steps < _MAX_PLAN_ACTIONS:
                     self._continuation_window = target
                     self._plan_follow_up = True
                     result["may_continue"] = True
+                    if needs_inspection:
+                        result["next_step_if_needed"] = {"tool": "read_window", "args": {"detail": "controls"}}
                 elif self._plan_rounds == 1 and all(step["tool"] in _PLAN_OBSERVATIONS for step in plan.receipts):
                     self._plan_follow_up = True
                     result["may_continue"] = True
@@ -1179,24 +1205,36 @@ class LiveAssistant(QObject):
             try:
                 import pythoncom
 
-                pythoncom.CoInitialize()
-                initialized = True
+                apartment = (pythoncom.COINIT_MULTITHREADED if name in _UI_AUTOMATION_TOOLS
+                             else pythoncom.COINIT_APARTMENTTHREADED)
+                try:
+                    pythoncom.CoInitializeEx(apartment)
+                    initialized = True
+                except pythoncom.com_error as error:
+                    if error.hresult != -2147417850:  # RPC_E_CHANGED_MODE
+                        raise
                 result, local = self._run_tool(
                     call, foreground, focus, window, edit, file, research, urls, recycle_target,
                     click_target=click_target, **({"required_editor": required_editor} if required_editor else {}))
             except Exception as error:
                 result, local = {"error": request_failure(error)}, None
-                _LOG.debug("Live tool %s failed (%s)", name, type(error).__name__)
+                _LOG.warning("Live tool %s failed (%s)", name, type(error).__name__)
             finally:
                 if initialized:
                     pythoncom.CoUninitialize()
-            _LOG.debug("Live tool %s %.0f ms", name, (time.monotonic() - started) * 1000)
+            elapsed = (time.monotonic() - started) * 1000
+            if elapsed >= 1000 or call.cancelled.is_set():
+                _LOG.info("Live tool %s took %.0f ms (cancelled=%s)", name, elapsed, call.cancelled.is_set())
             try:
                 self.worked.emit(call, result, local)
             except RuntimeError:
                 pass
 
-        Thread(target=run, name=f"Poppy Live {name}", daemon=True).start()
+        try:
+            Thread(target=run, name=f"Poppy Live {name}", daemon=True).start()
+        except RuntimeError:
+            del self._jobs[call.id]
+            self._result(call, {"error": "tool_unavailable"})
 
     def _set_brightness(self, call):
         manager = self._notch.bright_ctrl
@@ -1335,7 +1373,13 @@ class LiveAssistant(QObject):
 
     @Slot(object, object, object)
     def _complete(self, call, result, local):
-        if self._jobs.pop(call.id, None) is not call or not self._active or call.cancelled.is_set():
+        if self._jobs.get(call.id) is not call:
+            return
+        del self._jobs[call.id]
+        if not self._active:
+            return
+        if call.cancelled.is_set():
+            self._advance()
             return
         if local is not None:
             if call.name in {"open_app", "switch_window"}:
@@ -1384,6 +1428,9 @@ class LiveAssistant(QObject):
 
     def _result(self, call, result):
         if self._active:
+            if error := result.get("error"):
+                name = result.get("failed_tool", call.name)
+                _LOG.info("Live result %s: %s", name if name in TOOLS or name == "plan_actions" else "unknown_tool", error)
             plan = self._plan
             if plan is not None and plan.current is call:
                 plan.current = None
