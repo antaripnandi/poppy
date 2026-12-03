@@ -147,6 +147,8 @@ def read_window(window, detail, cancel):
 
     def collect(element, item):
         nonlocal text_remaining
+        if detail == "controls" and item["role"] == "text":
+            return True
         if item["label"] or item["role"] in {"edit", "document"}:
             controls.append(item)
         if detail != "controls" and text_remaining > 0 and item["role"] in {"edit", "document"}:
@@ -218,7 +220,29 @@ def _find_named_control(window, label, cancel, collect):
     return (True, "") if foreground_window() == window and not cancel.is_set() else (False, "focus_changed")
 
 
-def click_control(window, label, cancel, *, approved=None, focus=False):
+def _point_at_control(window, element, item, kind, cancel):
+    """Use physical coordinates only when UI Automation can verify the hit target."""
+    from poppy.core.screen_assistant import pointer_window, send_pointer_action
+
+    left, top, right, bottom = item["bounds"]
+    x, y = (left + right) // 2, (top + bottom) // 2
+    target = pointer_window(x, y)
+    identity = native._element_runtime_id(element)
+    if not target or (target[0], target[2]) != window or not identity:
+        return False
+    method = native._uia_method
+    with _windows_com_interface("e22ad333-b25f-460c-83d0-0581107395c9",
+                                "34723aff-0c9d-49d0-9896-7ab52df8cd8a") as (client, _):
+        method(client, 61, wt.DWORD)(client, 200)
+        method(client, 63, wt.DWORD)(client, 200)
+        with native._uia_object(client, 7, (wt.POINT, wt.POINT(x, y))) as hit:
+            if not hit or native._element_runtime_id(hit) != identity:
+                return False
+    return (not cancel.is_set() and foreground_window() == window
+            and send_pointer_action(kind, x, y, expected_window=target))
+
+
+def click_control(window, label, cancel, *, approved=None, focus=False, pointer=None):
     """Invoke a uniquely named control or focus a verified editable field."""
     matches = []
     normalize = lambda value: " ".join(re.findall(r"[^\W_]+", value.casefold()))
@@ -248,13 +272,19 @@ def click_control(window, label, cancel, *, approved=None, focus=False):
             return {"error": "control_lookup_limited" if not complete else "control_not_found"}, None
         element, item = matches[0]
         evidence = window, item["label"], item["role"], tuple(item["bounds"])
+        if pointer == "click":
+            evidence += (pointer,)
         if approved is not None and evidence != approved:
             return {"error": "control_changed"}, None
-        if not focus and approved is None and _RISKY_CLICK.search(normalize(item["label"])):
+        if not focus and pointer != "move" and approved is None and _RISKY_CLICK.search(normalize(item["label"])):
             return {"confirmation_required": True, "label": item["label"]}, evidence
         current, _ = _control_details(element)
         if current != item or foreground_window() != window or cancel.is_set():
             return {"error": "control_changed"}, None
+        if pointer is not None:
+            if not _point_at_control(window, element, item, pointer, cancel):
+                return {"error": "pointer_target_unverified"}, None
+            return {"requested": True, "label": item["label"]}, None
         if focus:
             identity = native._element_runtime_id(element)
             hwnd = wt.HWND()
@@ -282,6 +312,10 @@ def click_control(window, label, cancel, *, approved=None, focus=False):
                     verified = (method(selection, 6, ct.POINTER(wt.BOOL))(selection, ct.byref(selected)) >= 0
                                 and bool(selected.value))
                     return {"requested": True, "verified": verified, "label": item["label"]}, None
+                if selection:
+                    return {"error": "control_invoke_unavailable"}, None
+        if _point_at_control(window, element, item, "click", cancel):
+            return {"requested": True, "label": item["label"]}, None
         return {"error": "control_invoke_unavailable"}, None
     finally:
         for element, _ in matches:

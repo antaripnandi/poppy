@@ -59,7 +59,7 @@ transcription provider and cleanup sends the transcript to the chosen editor. Fr
 provider account or project. Poppy respects rate-limit cooldowns and uses another configured provider.
 ## Live conversation
 
-In **Settings → Voice typing**, add a Gemini key and enable **Live conversation**. Enable **Actions shortcut** to press **Ctrl+Alt+A** once to start and again to hang up. You can also open **Actions** in the drawer and choose **Speak**. Say “hang up” to end the conversation by voice. Right-click the floating Poppy companion for mute, captions, sources, and screen sharing. **Mute** closes microphone capture until you turn it back on. The character follows the pointer and parks at an edge during keyboard activity.
+In **Settings → Voice typing**, add a Gemini key and enable **Live conversation**. Enable **Actions shortcut** to press **Ctrl+Alt+A** once to start and again to hang up. You can also open **Actions** in the drawer and choose **Speak**. Say “hang up” to end the conversation by voice. Right-click the floating Poppy companion for mute, captions, sources, screen sharing, and **Companion position**. Pick a corner or say “Pin yourself to the top right.” Poppy remembers the corner. Choose **Follow pointer** or say “Follow my pointer again” to move with the pointer. The companion hides after six idle seconds and comes back when you speak. **Mute** closes microphone capture until you turn it back on.
 
 Gemini receives microphone audio and sends back spoken audio throughout the active session. Google documents a free tier for [Gemini 3.8 Live](https://aistudio.google.com/docs/pricing#gemini-3.8-live). Quotas vary by project and free-tier data can be used to improve Google’s services. Poppy ends idle conversations at the configured timeout and caps sessions at 20 minutes. Dictation and Edit Mode have their own shortcuts.
 
@@ -73,7 +73,9 @@ Try “What app am I using?”, “List the buttons in this window”, or “Rea
 
 Enable **Allow app control** in Voice typing, then start a new conversation. Say “Click the Settings button” to invoke a uniquely named control in the foreground app. For sensitive actions such as **Send** or **Delete**, Poppy names the control and asks you to say “Confirm click.” The original window and control must still match.
 
-For messengers that send with Enter, say “Write hi and press Enter” or “Press Enter” after Poppy writes a draft. Say “Confirm Enter” when prompted. Poppy checks the same field, draft, and caret before pressing the key. The app decides whether Enter sends the message or adds a new line.
+Try “Open Discord settings and go to Voice & Video.” Poppy can inspect the current controls, use one, and inspect the new view during the same request. A follow-up stays in the verified window. Say “Point at Settings” to move the real mouse. For a mouse click, Poppy checks that Windows identifies the same control at the click point.
+
+For messengers that send with Enter, say “Press Enter” after Poppy writes a draft. Poppy verifies the same field, window, and draft text, even if you moved the caret. When a combined draft-and-send request asks for confirmation, you can say “Yes, send it.” The app decides whether Enter sends the message or adds a new line.
 
 With app control on, try “Open a new tab”, “Switch to the next tab”, “Close the current tab”, or “Reopen the last closed tab” in a supported browser. You can also say “Open Notepad and then open a new tab” on a Windows version with tabbed Notepad.
 

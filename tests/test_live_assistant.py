@@ -216,6 +216,38 @@ def test_risky_windows_click_rechecks_the_control_and_only_invokes_once(monkeypa
     assert invocations == [1]
 
 
+def test_real_pointer_requires_the_inspected_element_at_the_hit_point(monkeypatch):
+    from poppy.core import screen_assistant
+
+    window = (10, 20)
+    hit_identity = [(42,)]
+    sent = []
+
+    @contextmanager
+    def automation(*_):
+        yield "client", None
+
+    @contextmanager
+    def element_at_point(client, slot, point):
+        assert client == "client" and slot == 7 and (point[1].x, point[1].y) == (40, 30)
+        yield "hit"
+
+    monkeypatch.setattr(uia, "_windows_com_interface", automation)
+    monkeypatch.setattr(uia, "foreground_window", lambda: window)
+    monkeypatch.setattr(uia.native, "_uia_object", element_at_point)
+    monkeypatch.setattr(uia.native, "_uia_method", lambda *args: lambda *_: 0)
+    monkeypatch.setattr(uia.native, "_element_runtime_id", lambda element: (42,) if element == "control" else hit_identity[0])
+    monkeypatch.setattr(screen_assistant, "pointer_window", lambda *_: (10, 99, 20))
+    monkeypatch.setattr(screen_assistant, "send_pointer_action",
+                        lambda *args, **kwargs: sent.append((args, kwargs)) or True)
+    item = {"bounds": [20, 10, 60, 50]}
+    assert uia._point_at_control(window, "control", item, "click", Event())
+    assert sent == [(("click", 40, 30), {"expected_window": (10, 99, 20)})]
+    hit_identity[0] = (43,)
+    assert not uia._point_at_control(window, "control", item, "click", Event())
+    assert len(sent) == 1
+
+
 def test_rapid_reopen_keeps_workers_alive_until_their_own_thread_deletes_them(audit_app, monkeypatch):
     monkeypatch.setattr(live.LiveConversation, "_connect", lambda self: None)
     parent = QWidget()
@@ -579,6 +611,8 @@ def test_plan_validates_scopes_and_never_includes_a_final_confirmation():
     assert not tools.plan_steps(plan("act_in_app", label="Search", operation="focus"), False, False)
     assert not tools.plan_steps(plan("press_enter", operation="confirm"), False, True)
     assert not tools.plan_steps(plan("confirm_recycle"), False, True)
+    assert tools.plan_steps(plan("act_in_app", label="Settings", operation="pointer_click"), False, True)
+    assert not tools.plan_steps(plan("act_in_app", label="Settings", operation="pointer_click", x="7"), False, True)
     assert not tools.plan_steps(plan("focus_timer", operation="deleteLater"), False, True)
     assert not tools.plan_steps(plan("open_page", url="file:///C:/"), False, True)
     assert not tools.plan_steps(plan("system_volume", operation="adjust", level="-21"), False, True)
@@ -586,6 +620,56 @@ def test_plan_validates_scopes_and_never_includes_a_final_confirmation():
     assert tools.confirmation("Yeah, send it.", "press_enter")
     assert not tools.confirmation("Yeah, send it.", "confirm_recycle")
     assert not tools.confirmation("No, don't send it.", "press_enter")
+
+
+def test_live_continues_after_navigation_and_stops_if_focus_changes(audit_app, monkeypatch):
+    parent, controller = _controller()
+    controller._app_control = True
+    window = (10, 20)
+    controller._foreground = window
+    focused = [window]
+    monkeypatch.setattr(live_assistant, "foreground_window", lambda: focused[0])
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    reviewed, answers, actions = [], [], []
+    monkeypatch.setattr(controller._plan_review, "start", lambda *a, **kw: reviewed.append(kw))
+    controller.send_response.connect(answers.append)
+    screens = iter(("Settings", "Voice & Video"))
+
+    def dispatch(call):
+        actions.append(call.name)
+        if call.name == "open_app":
+            controller._window = window
+            controller._verified_target = call.args
+        current = {"controls": [{"label": next(screens), "enabled": True}]} if call.name == "read_window" else {"verified": True}
+        controller._result(call, current)
+
+    monkeypatch.setattr(controller, "_dispatch", dispatch)
+    controller._caption("You", "Open Discord settings and go to Voice & Video.")
+    clock[0] += .25
+    observe = {"tool": "read_window", "args": {"detail": "controls"}}
+
+    def submit(identifier, steps, *, approve=True):
+        controller._calls([{"id": identifier, "name": "plan_actions", "args": {"steps": steps}}])
+        if approve:
+            controller._plan_review.finished.emit(True, "")
+            event_loop = QEventLoop()
+            QTimer.singleShot(320, event_loop, event_loop.quit)
+            event_loop.exec()
+
+    submit("open", [{"tool": "open_app", "args": {"app": "Discord"}}])
+    assert answers[-1]["response"]["may_continue"]
+    submit("inspect", [observe])
+    assert answers[-1]["response"]["may_continue"]
+    submit("settings", [{"tool": "act_in_app", "args": {"label": "Settings"}}, observe])
+    assert reviewed[-1]["verified_target"] == {"app": "Discord"}
+    assert answers[-1]["response"]["may_continue"] and len(actions) == 4
+    focused[0] = (30, 40)
+    submit("voice-video", [{"tool": "act_in_app", "args": {"label": "Voice & Video"}}], approve=False)
+    assert answers[-1]["response"]["error"] == "continuation_window_changed"
+    assert len(actions) == 4
+    controller.hang_up()
+    parent.close()
 
 
 def test_screen_tool_captures_once_and_attaches_image_to_its_response(audit_app, monkeypatch):
@@ -874,11 +958,26 @@ def test_idle_live_bubble_hides_without_hanging_up(audit_app):
     controller._bubble.present()
     controller._status("Listening")
     assert controller._idle_bubble.isActive()
+    assert controller._idle_bubble.interval() == 6000
     controller._park_idle_bubble()
     assert controller.active and not controller._bubble.isVisible()
     assert not controller._bubble._following.isActive()
     controller._speech_started()
     assert controller._bubble.isVisible()
+    controller.hang_up()
+    parent.close()
+
+
+def test_live_companion_restores_a_saved_corner(audit_app):
+    parent, controller = _controller()
+    assert controller._bubble._set_avatar_corner("bottom-right")
+    restored = LiveBubble(controller, parent)
+    bounds = QRect(-1000, 0, 1000, 600)
+    first, _ = restored._pointer_target(QPoint(-930, 60), bounds)
+    second, _ = restored._pointer_target(QPoint(-510, 300), bounds)
+    assert first == second == QPoint(bounds.right() + 1 - restored.width(), bounds.bottom() + 1 - restored.height())
+    assert restored._set_avatar_corner(None)
+    assert LiveBubble(controller, parent)._pin_corner is None
     controller.hang_up()
     parent.close()
 

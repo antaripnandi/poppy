@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass, field
+import json
 from datetime import date
 import logging
 import os
@@ -28,6 +29,7 @@ from poppy.core.live_tools import (
     local_permission, locally_proven_plan, needs_opened_editor, plan_steps, public_url, request_failure, weather,
 )
 from poppy.core.screen_assistant import live_jpeg, pointer_window, screen_snapshot, send_pointer_action, visible_window_snapshot
+from poppy.core.storage import data_path, write_json
 from poppy.ui.cursor_bubble import CursorBubble, bubble_position
 from poppy.ui.extended_views import clean_clipboard_link
 from poppy.ui.screen_assistant import RegionPicker
@@ -38,6 +40,10 @@ _LOG = logging.getLogger(__name__)
 _PLAN_OBSERVATIONS = frozenset({"look_at_screen", "where_now", "list_windows", "read_window", "list_browser_tabs",
                                "find_file", "get_weather", "search_web", "extract_page", "current_track"})
 _PLAN_OFFLINE_CHECKS = _PLAN_OBSERVATIONS | {"open_app", "switch_window", "tab_action", "switch_browser_tab", "open_page"}
+_MAX_DESKTOP_ROUNDS = 5
+_MAX_PLAN_ACTIONS = 16
+_AVATAR_CORNERS = {"top-left": "Top left", "top-right": "Top right",
+                   "bottom-left": "Bottom left", "bottom-right": "Bottom right"}
 _ACTION_TIMEOUTS = {
     "open_app": "Opening the app timed out",
     "switch_window": "Switching windows timed out",
@@ -81,6 +87,9 @@ _TOOL_FEEDBACK = {
     "plan_review_timed_out": "Checking the task timed out",
     "destination_not_verified": "The requested destination wasn’t verified",
     "file_unavailable": "That file result is no longer available",
+    "continuation_window_changed": "The app changed while Poppy was working",
+    "control_not_in_inspection": "That control wasn’t in the last window inspection",
+    "pointer_target_unverified": "Windows couldn’t verify the mouse target",
 }
 
 
@@ -103,12 +112,23 @@ class SpokenPlan:
     editor_target: tuple | None = None
     image: bytes = b""
     review_retried: bool = False
+    inspected_window: tuple | None = None
+    locally_verified: bool = False
 
 
 class LiveBubble(CursorBubble):
     def __init__(self, controller, parent):
         super().__init__(parent, "Poppy Live", 52, framed=False)
         self._controller = controller
+        self._pin_file = data_path("live-avatar.json")
+        try:
+            saved = json.loads(self._pin_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        saved = saved if isinstance(saved, dict) else {}
+        corner = saved.get("corner")
+        self._pin_corner = corner if isinstance(corner, str) and corner in _AVATAR_CORNERS else None
+        self._pin_display = saved.get("display")
         self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
         self.content.setContentsMargins(0, 0, 0, 0)
         self.content.setSpacing(2)
@@ -230,10 +250,32 @@ class LiveBubble(CursorBubble):
             self.setMask(hit)
 
     def _pointer_target(self, cursor, bounds):
+        if self._pin_corner in _AVATAR_CORNERS:
+            x = bounds.left() if self._pin_corner.endswith("left") else max(bounds.left(), bounds.right() + 1 - self.width())
+            y = bounds.top() if self._pin_corner.startswith("top") else max(bounds.top(), bounds.bottom() + 1 - self.height())
+            return QPoint(x, y), self._side
         target, side = bubble_position(cursor, QSize(self._avatar.width(), self.height()), bounds, self._side)
         x = target.x() - (self.width() - self._avatar.width()) // 2
         target.setX(max(bounds.left(), min(x, bounds.right() + 1 - self.width())))
         return target, side
+
+    def _screen_for_cursor(self, cursor):
+        if self._pin_corner in _AVATAR_CORNERS:
+            return next((screen for screen in QGuiApplication.screens() if screen.name() == self._pin_display),
+                        QGuiApplication.primaryScreen())
+        return super()._screen_for_cursor(cursor)
+
+    def _set_avatar_corner(self, corner):
+        display = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        display_name = display.name() if corner and display else None
+        try:
+            write_json(self._pin_file, {"corner": corner, "display": display_name})
+        except OSError:
+            self._controller._status("Couldn’t save the companion position")
+            return False
+        self._pin_corner, self._pin_display = corner, display_name
+        self._cursor_screen = None
+        return True
 
     def _toggle_caption(self, visible):
         self._captions_enabled = visible
@@ -251,6 +293,11 @@ class LiveBubble(CursorBubble):
         captions.setChecked(self._captions_enabled)
         captions.toggled.connect(self._toggle_caption)
         menu.addAction("Share screen area", controller.share_area)
+        position = menu.addMenu("Companion position")
+        for corner, title in [(None, "Follow pointer"), *_AVATAR_CORNERS.items()]:
+            item = position.addAction(title, lambda checked=False, corner=corner: self._set_avatar_corner(corner))
+            item.setCheckable(True)
+            item.setChecked(corner == self._pin_corner)
         if controller._pending_urls:
             sources = menu.addMenu("Sources")
             for url, title in controller._pending_urls.items():
@@ -303,8 +350,7 @@ class LiveAssistant(QObject):
         self._provider_activity = False
         self._denied = set()
         self._plan = None
-        self._plan_rounds = 0
-        self._plan_follow_up = False
+        self._reset_plan_turn()
         self._plan_key = ""
         self._plan_review = LivePlanReview(self)
         self._plan_review.finished.connect(self._reviewed_plan)
@@ -314,7 +360,7 @@ class LiveAssistant(QObject):
         self._feedback = ""
         self._feedback_timer = QTimer(self, interval=3600, singleShot=True)
         self._feedback_timer.timeout.connect(self._clear_feedback)
-        self._idle_bubble = QTimer(self, interval=2200, singleShot=True)
+        self._idle_bubble = QTimer(self, interval=6000, singleShot=True)
         self._idle_bubble.timeout.connect(self._park_idle_bubble)
         self._device_refresh = QTimer(self, interval=180, singleShot=True)
         self._device_refresh.timeout.connect(self._refresh_audio_devices)
@@ -329,6 +375,15 @@ class LiveAssistant(QObject):
     @property
     def active(self):
         return self._active
+
+    def _reset_plan_turn(self):
+        self._plan_rounds = 0
+        self._plan_follow_up = False
+        self._continuation_window = None
+        self._inspected_controls = None
+        self._turn_clicks = set()
+        self._turn_steps = 0
+        self._verified_target = None
 
     def start(self, key, config, tavily):
         if self._thread is not None:
@@ -348,8 +403,7 @@ class LiveAssistant(QObject):
         self._speech = self._reply = ""
         self._new_turn = True
         self._plan_key = key
-        self._plan_rounds = 0
-        self._plan_follow_up = False
+        self._reset_plan_turn()
         self._file_until = 0.0
         self._confirmation_at = self._utterance_at = 0.0
         self._history = LiveHistory() if config.get("live_remember", False) else None
@@ -629,8 +683,7 @@ class LiveAssistant(QObject):
                 self._denied.clear()
                 self._window = None
                 self._named_destination = False
-                self._plan_rounds = 0
-                self._plan_follow_up = False
+                self._reset_plan_turn()
                 if time.monotonic() >= self._file_until:
                     self._file = None
                 self._call_count = 0
@@ -842,16 +895,37 @@ class LiveAssistant(QObject):
         if advice_or_denial(self._speech) and any(step["tool"] not in _PLAN_OBSERVATIONS for step in steps):
             self._result(call, {"error": "plan_does_not_match_request", "do_not_retry": True})
             return
+        if self._turn_steps + len(steps) > _MAX_PLAN_ACTIONS:
+            self._result(call, {"error": "turn_tool_limit", "do_not_retry": True})
+            return
+        if self._continuation_window is not None:
+            if foreground_window() != self._continuation_window:
+                self._plan_follow_up = False
+                self._result(call, {"error": "continuation_window_changed", "do_not_retry": True})
+                return
+            for step in steps:
+                name, args = step["tool"], step["args"]
+                if not (name in {"act_in_app", "insert_text", "scroll_window"} or name == "read_window" and args["detail"] == "controls"
+                        or name == "look_at_screen" and args["target"] == "window"):
+                    self._plan_follow_up = False
+                    self._result(call, {"error": "continuation_scope_changed", "do_not_retry": True})
+                    return
+        self._turn_steps += len(steps)
         self._plan_rounds += 1
         self._plan_follow_up = False
         self._pending_recycle = self._pending_click = self._pending_enter = None
         plan = self._plan = SpokenPlan(call, self._speech, deque(steps))
         if (locally_proven_plan(self._speech, steps)
                 or len(steps) == 1 and steps[0]["tool"] == "press_enter" and self._explicit_enter()):
+            plan.locally_verified = True
             QTimer.singleShot(0, self, lambda: self._advance_plan(plan))
             return
         self._status("Checking request")
-        self._plan_review.start(self._plan_key, self._speech, steps)
+        self._review_steps(plan, steps)
+
+    def _review_steps(self, plan, steps):
+        options = {"verified_target": self._verified_target} if self._verified_target else {}
+        self._plan_review.start(self._plan_key, plan.speech, steps, **options)
 
     @Slot(object, str)
     def _reviewed_plan(self, approved, error):
@@ -864,7 +938,7 @@ class LiveAssistant(QObject):
             else:
                 plan.review_retried = True
                 plan.speech = self._speech
-                self._plan_review.start(self._plan_key, plan.speech, list(plan.steps))
+                self._review_steps(plan, list(plan.steps))
         elif approved is not True:
             if error and all(step["tool"] in _PLAN_OFFLINE_CHECKS
                              and local_permission(step["tool"], step["args"], plan.speech,
@@ -884,8 +958,27 @@ class LiveAssistant(QObject):
             return
         step = plan.steps.popleft()
         name, args = step["tool"], step["args"].copy()
+        if self._continuation_window is not None and foreground_window() != self._continuation_window:
+            self._finish_plan("continuation_window_changed")
+            return
+        if self._continuation_window is not None and name == "insert_text" and plan.editor_target is None:
+            self._finish_plan("focus_an_editable_field")
+            return
         if name in {"open_app", "switch_window", "tab_action", "open_page", "open_file"}:
             plan.editor_target = None
+            self._inspected_controls = None
+        if name == "act_in_app" and (self._continuation_window is not None or self._inspected_controls is not None):
+            label = desktop.words(args["label"])
+            if label not in (self._inspected_controls or ()):
+                self._finish_plan("control_not_in_inspection")
+                return
+            if args.get("operation") not in {"focus", "point"}:
+                signature = (self._window or self._foreground, label)
+                if signature in self._turn_clicks:
+                    self._finish_plan("already_attempted_in_this_turn")
+                    return
+                self._turn_clicks.add(signature)
+                self._inspected_controls = set()
         if name == "open_file":
             if self._file is None or time.monotonic() >= self._file_until:
                 self._finish_plan("file_unavailable")
@@ -910,10 +1003,20 @@ class LiveAssistant(QObject):
                 result.update(error=error, do_not_retry=True)
                 if plan.receipts and plan.receipts[-1].get("error") == error:
                     result["failed_tool"] = plan.receipts[-1]["tool"]
-            elif (self._plan_rounds == 1 and not plan.steps and plan.receipts
-                  and all(step["tool"] in _PLAN_OBSERVATIONS for step in plan.receipts)):
-                self._plan_follow_up = True
-                result["may_continue"] = True
+            elif not plan.steps and plan.receipts:
+                last = plan.receipts[-1]
+                target = None
+                if last["tool"] == "read_window":
+                    target = plan.inspected_window
+                elif last["tool"] in {"open_app", "switch_window"} and last.get("verified") and not plan.locally_verified:
+                    target = self._window
+                if target and self._plan_rounds < _MAX_DESKTOP_ROUNDS and self._turn_steps < _MAX_PLAN_ACTIONS:
+                    self._continuation_window = target
+                    self._plan_follow_up = True
+                    result["may_continue"] = True
+                elif self._plan_rounds == 1 and all(step["tool"] in _PLAN_OBSERVATIONS for step in plan.receipts):
+                    self._plan_follow_up = True
+                    result["may_continue"] = True
             if plan.image and not error:
                 self.send_image_response.emit(plan.image, {"id": plan.call.id, "name": plan.call.name, "response": result})
             else:
@@ -926,6 +1029,11 @@ class LiveAssistant(QObject):
             return
         if name == "look_at_screen":
             self._look_at_screen(call)
+            return
+        if name == "pin_avatar":
+            corner = args["corner"]
+            saved = self._bubble._set_avatar_corner(None if corner == "follow" else corner)
+            self._result(call, {"verified": True, "position": corner} if saved else {"error": "avatar_position_not_saved"})
             return
         if name == "find_file":
             self._file = None
@@ -1029,6 +1137,9 @@ class LiveAssistant(QObject):
             x, y = win32api.GetCursorPos()
             target = pointer_window(x, y)
             direction = args["direction"]
+            if self._continuation_window is not None and (not target or (target[0], target[2]) != self._continuation_window):
+                self._result(call, {"error": "continuation_window_changed"})
+                return
             if direction == "same":
                 previous = self._last_scroll
                 if not previous or previous[0] != target or time.monotonic() - previous[2] > 30:
@@ -1152,9 +1263,15 @@ class LiveAssistant(QObject):
                 if not same:
                     return {"error": "control_focus_not_verified"}, None
                 return result, editor.target
+            operation = args.get("operation")
+            if operation in {"point", "pointer_click"}:
+                return desktop.live_accessibility.click_control(
+                    window or foreground, args["label"], cancel, pointer="move" if operation == "point" else "click")
             return desktop.live_accessibility.click_control(window or foreground, args["label"], cancel)
         if name == "confirm_click":
-            return desktop.live_accessibility.click_control(click_target[0], click_target[1], cancel, approved=click_target)
+            return desktop.live_accessibility.click_control(
+                click_target[0], click_target[1], cancel, approved=click_target,
+                **({"pointer": "click"} if len(click_target) == 5 else {}))
         if name == "press_enter":
             return desktop.enter_after_edit(last_edit, cancel, confirmed=args["operation"] == "confirm")
         if name == "tab_action":
@@ -1215,6 +1332,7 @@ class LiveAssistant(QObject):
         if local is not None:
             if call.name in {"open_app", "switch_window"}:
                 self._window = local
+                self._verified_target = call.args
             elif call.name in {"insert_text", "revise_text", "undo_edit"}:
                 self._edit = local if call.name != "undo_edit" else None
                 if self._edit is not None and self._edit.after.strip():
@@ -1262,6 +1380,10 @@ class LiveAssistant(QObject):
             if plan is not None and plan.current is call:
                 plan.current = None
                 plan.receipts.append({"tool": call.name, **result})
+                if call.name == "read_window" and call.args.get("detail") == "controls" and result.get("controls"):
+                    plan.inspected_window = self._window or self._foreground
+                    self._inspected_controls = {desktop.words(item["label"]) for item in result["controls"]
+                                                if item.get("label") and item.get("enabled", True)}
                 if result.get("error"):
                     self._finish_plan(result["error"])
                 elif result.get("confirmation_required"):
@@ -1269,7 +1391,8 @@ class LiveAssistant(QObject):
                 elif plan.steps and call.name in {"open_app", "switch_window", "open_page", "open_file", "tab_action"} and not result.get("verified"):
                     self._finish_plan("destination_not_verified")
                 else:
-                    QTimer.singleShot(0, self, lambda: self._advance_plan(plan))
+                    delay = 250 if call.name == "act_in_app" and plan.steps and plan.steps[0]["tool"] == "read_window" else 0
+                    QTimer.singleShot(delay, self, lambda: self._advance_plan(plan))
                 return
             feedback = _TOOL_FEEDBACK.get(result.get("error"))
             if result.get("error") == "tool_timed_out":

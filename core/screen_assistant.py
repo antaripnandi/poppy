@@ -275,8 +275,10 @@ def send_pointer_action(kind, x, y, expected_window=None):
     user = _user32()
     if any(user.GetAsyncKeyState(key) < 0 for key in (0x01, 0x02, 0x04, 0x10, 0x11, 0x12, 0x5b, 0x5c)):
         return False
+    if expected_window and pointer_window(x, y) != expected_window:
+        return False
     if kind in _SCROLL_DELTA:
-        if not expected_window or pointer_window(x, y) != expected_window:
+        if not expected_window:
             return False
         if target != win32gui.WindowFromPoint((x, y)) or not all(-32768 <= axis < 32768 for axis in (x, y)):
             return False
@@ -297,6 +299,8 @@ def send_pointer_action(kind, x, y, expected_window=None):
     inputs = (_Input * len(events))()
     for index, event in enumerate(events):
         inputs[index].data.mouse = event
+    if expected_window and pointer_window(x, y) != expected_window:
+        return False
     sent = user.SendInput(len(inputs), inputs, ct.sizeof(_Input))
     if sent == 2:  # Release a mouse-down if Windows accepted only the first two inputs.
         user.SendInput(1, ct.byref(inputs[2]), ct.sizeof(_Input))

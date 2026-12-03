@@ -94,6 +94,9 @@ class CursorBubble(QDialog):
     def _pointer_target(self, cursor, bounds):
         return bubble_position(cursor, self.size(), bounds, self._side)
 
+    def _screen_for_cursor(self, cursor):
+        return QGuiApplication.screenAt(cursor) or QGuiApplication.primaryScreen()
+
     def _follow(self):
         now = time.monotonic()
         cursor = QCursor.pos()
@@ -101,7 +104,7 @@ class CursorBubble(QDialog):
             self._avatar.tick(cursor, min(0.05, now - self._tick_at), self._motion)
         self._tick_at = now
         pinned = self.pinned and self.isVisible()
-        display = self.screen() if pinned else QGuiApplication.screenAt(cursor) or QGuiApplication.primaryScreen()
+        display = self.screen() if pinned else self._screen_for_cursor(cursor)
         if display is None:
             return
         bounds = display.availableGeometry().adjusted(8, 8, -8, -8)

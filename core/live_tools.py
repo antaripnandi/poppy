@@ -38,8 +38,9 @@ TOOLS = {
                         "Use detail controls for labels and roles, text for visible document text, or document only "
                         "if asked for the whole document including text below the fold.", (("detail", 8),)),
     "act_in_app": Tool("Click one visible, uniquely named button, link, or menu item in the focused app. "
-                       "Use operation focus to focus a named editable control before writing into it.",
-                       (("label", 180), ("operation?", 5))),
+                       "Use focus on an editable control, point to move the real pointer without clicking, "
+                       "or pointer_click to click with the real mouse. Read controls again after navigating.",
+                       (("label", 180), ("operation?", 13))),
     "confirm_click": Tool("Confirm the pending click after a separate spoken affirmative."),
     "press_enter": Tool("Press Enter in the last verified draft field. Use prepare for a direct request to press Enter "
                         "or send the draft. Poppy can execute a separate follow-up request on the existing draft "
@@ -60,6 +61,7 @@ TOOLS = {
                           "asks to scroll more in the previous direction.", (("direction", 4),)),
     "move_pointer": Tool("Move the mouse cursor without clicking. Direction is left, right, up, down, or center.",
                          (("direction", 6),)),
+    "pin_avatar": Tool("Pin Poppy's companion to a corner or let it follow the pointer again.", (("corner", 12),)),
     "find_file": Tool("Find a file in Downloads or Documents. Supply the spoken name or extension.", (
         ("name", 120), ("folder", 12)), True),
     "open_file": Tool("Open a file returned by find_file, using its opaque result id. In a plan use @last for the last verified file.", (("file_id", 32),)),
@@ -97,7 +99,7 @@ TOOLS = {
 
 
 _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
-                ("act_in_app", "operation"): ["click", "focus"],
+                ("act_in_app", "operation"): ["click", "focus", "point", "pointer_click"],
                 ("read_window", "detail"): ["controls", "text", "document"],
                 ("press_enter", "operation"): ["prepare", "confirm"],
                 ("tab_action", "operation"): ["new", "next", "previous", "close", "reopen"],
@@ -105,6 +107,7 @@ _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
                 ("system_volume", "operation"): ["status", "set", "adjust", "mute", "unmute"],
                 ("media_playback", "operation"): ["status", "play", "pause", "next", "previous"],
                 ("move_pointer", "direction"): ["left", "right", "up", "down", "center"],
+                ("pin_avatar", "corner"): ["top-left", "top-right", "bottom-left", "bottom-right", "follow"],
                 ("scroll_window", "direction"): ["up", "down", "same"]}
 APP_CONTROL = frozenset({"act_in_app", "confirm_click", "press_enter", "tab_action"})
 CONFIRM_TOOLS = frozenset({"confirm_click", "confirm_recycle"})
@@ -349,7 +352,7 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return args["detail"] == "text" or (args["detail"] == "document" and said(
             ("whole", "entire", "full", "off screen", "below the fold")))
     if name == "act_in_app":
-        if args.get("operation") == "focus":
+        if args.get("operation", "click") != "click":
             return False
         label = words(args["label"])
         return bool(label and re.fullmatch(
