@@ -38,6 +38,19 @@ from poppy.ui.theme import set_widget_style
 
 
 _LOG = logging.getLogger(__name__)
+_SAFE_LOG_KEYS = ("operation", "source", "app", "strategy", "reason", "returncode", "error", "verified", "matched")
+
+
+def _safe_log_fields(args, result) -> str:
+    picked = {}
+    for mapping in (args, result):
+        if isinstance(mapping, dict):
+            for key in _SAFE_LOG_KEYS:
+                if key in mapping and mapping[key] is not None and mapping[key] != "":
+                    picked[key] = " ".join(str(mapping[key]).split())[:60]
+    if not picked:
+        return ""
+    return ", " + ", ".join(f"{key}={picked[key]}" for key in _SAFE_LOG_KEYS if key in picked)
 _PLAN_OBSERVATIONS = frozenset({"look_at_screen", "where_now", "list_windows", "read_window", "list_browser_tabs",
                                "find_file", "get_weather", "search_web", "extract_page", "current_track"})
 _PLAN_OFFLINE_CHECKS = _PLAN_OBSERVATIONS | {
@@ -1350,13 +1363,16 @@ class LiveAssistant(QObject):
                     **({"required_editor": required_editor} if required_editor else {}))
             except Exception as error:
                 result, local = {"error": request_failure(error)}, None
-                _LOG.warning("Live tool %s failed (%s)", name, type(error).__name__)
+                detail = str(error).splitlines()[0][:160] if str(error) else ""
+                _LOG.warning("Live tool %s failed (%s: %s)", name, type(error).__name__, detail)
             finally:
                 if initialized:
                     pythoncom.CoUninitialize()
             elapsed = (time.monotonic() - started) * 1000
-            if elapsed >= 1000 or call.cancelled.is_set():
-                _LOG.info("Live tool %s took %.0f ms (cancelled=%s)", name, elapsed, call.cancelled.is_set())
+            _LOG.info(
+                "Live tool %s done in %.0f ms (cancelled=%s%s)",
+                name, elapsed, call.cancelled.is_set(), _safe_log_fields(call.args, result),
+            )
             try:
                 self.worked.emit(call, result, local)
             except RuntimeError:

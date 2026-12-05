@@ -445,13 +445,28 @@ class MediaManager(QObject):
         self._dispatch_command("toggle")
 
     def control_playback(self, operation, source, cancel):
-        """Apply a live assistant request to the selected media session only."""
+        """Apply a live assistant request to the requested or selected media session."""
         with self._lock:
-            if not self._loop or not self._running or not 0 <= self._selected_index < len(self.sessions):
+            if not self._loop or not self._running or not self.sessions:
                 return {"error": "no_active_media"}
-            selected = self.sessions[self._selected_index]
-            if source and source.casefold() not in {selected.display_name.casefold(), selected.app_id.casefold()}:
-                return {"error": "requested_media_source_not_selected"}
+            selected = (
+                self.sessions[self._selected_index]
+                if 0 <= self._selected_index < len(self.sessions)
+                else self.sessions[0]
+            )
+            wanted = (source or "").strip().casefold()
+            if wanted:
+                def _matches(item):
+                    return (
+                        wanted in {item.display_name.casefold(), item.app_id.casefold()}
+                        or wanted in item.display_name.casefold()
+                    )
+
+                if not _matches(selected):
+                    matched = next((item for item in self.sessions if _matches(item)), None)
+                    if matched is None:
+                        return {"error": "requested_media_source_not_selected"}
+                    selected = matched
             session = selected.session_obj
             loop = self._loop
 

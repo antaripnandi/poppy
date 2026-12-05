@@ -19,16 +19,20 @@ def start_diagnostics(version):
     global _crash_file
 
     folder = data_dir()
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        handler = RotatingFileHandler(folder / "diagnostics.log", maxBytes=256 * 1024, backupCount=1, encoding="utf-8")
-    except OSError:
-        return
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
-    for name in (__name__, "poppy.core.live_conversation", "poppy.ui.live_assistant"):
-        logger = logging.getLogger(name)
-        logger.addHandler(handler)
-        logger.setLevel(logging.INFO)
+    log_path = (folder / "diagnostics.log").resolve()
+    poppy_logger = logging.getLogger("poppy")
+    poppy_logger.setLevel(logging.INFO)
+    if not any(
+        isinstance(existing, RotatingFileHandler) and Path(getattr(existing, "baseFilename", "")).resolve() == log_path
+        for existing in poppy_logger.handlers
+    ):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(log_path, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+        except OSError:
+            return
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        poppy_logger.addHandler(handler)
 
     crash = folder / "crash.log"
     try:
@@ -42,18 +46,22 @@ def start_diagnostics(version):
     previous_hook = sys.excepthook
     previous_thread_hook = threading.excepthook
 
-    def record(kind, trace):
+    def record(kind, value, trace):
+        try:
+            summary = " ".join(str(value or "").split())[:160]
+        except Exception:
+            summary = ""
         frames = " / ".join(f"{Path(frame.f_code.co_filename).name}:{line} {frame.f_code.co_name}"
                             for frame, line in traceback.walk_tb(trace))
-        _LOG.error("Unhandled %s at %s", kind.__name__, frames)
+        _LOG.error("Unhandled %s (%s) at %s", kind.__name__, summary, frames)
 
     def report(kind, value, trace):
-        record(kind, trace)
+        record(kind, value, trace)
         previous_hook(kind, value, trace)
 
     def report_thread(args):
         if args.exc_type is not SystemExit:
-            record(args.exc_type, args.exc_traceback)
+            record(args.exc_type, args.exc_value, args.exc_traceback)
         previous_thread_hook(args)
 
     sys.excepthook = report

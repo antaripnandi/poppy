@@ -536,3 +536,95 @@ def test_fullscreen_detection_ignores_non_fullscreen_quns_busy(monkeypatch):
     assert window.DynamicNotchWindow._is_fullscreen_app_active(dummy) is True
     scenario.update({"state": 3, "rect": (100, 100, 1200, 800)})
     assert window.DynamicNotchWindow._is_fullscreen_app_active(dummy) is True
+
+
+def test_diagnostics_logs_poppy_hierarchy_and_redacts_tool_fields(monkeypatch):
+    import logging
+    import threading
+    from logging.handlers import RotatingFileHandler
+    from pathlib import Path
+    from poppy.core import diagnostics
+    from poppy.ui.live_assistant import _safe_log_fields
+
+    poppy_logger = logging.getLogger("poppy")
+    before_handlers = list(poppy_logger.handlers)
+    prev_sys_hook, prev_thread_hook = sys.excepthook, threading.excepthook
+    prev_crash = diagnostics._crash_file
+    monkeypatch.setattr(diagnostics.faulthandler, "enable", lambda *_args: None)
+    try:
+        diagnostics.start_diagnostics("0.1.21")
+        diagnostics.start_diagnostics("0.1.21")
+        log_path = data_path("diagnostics.log").resolve()
+        matching = [
+            h for h in poppy_logger.handlers
+            if isinstance(h, RotatingFileHandler) and Path(getattr(h, "baseFilename", "")).resolve() == log_path
+        ]
+        assert len(matching) == 1
+        logging.getLogger("poppy.core.live_desktop").info("diag-hierarchy-check")
+        matching[0].flush()
+        assert "diag-hierarchy-check" in log_path.read_text(encoding="utf-8")
+    finally:
+        for h in list(poppy_logger.handlers):
+            if h not in before_handlers:
+                poppy_logger.removeHandler(h)
+                h.close()
+        if diagnostics._crash_file is not None and diagnostics._crash_file is not prev_crash:
+            diagnostics._crash_file.close()
+        diagnostics._crash_file = prev_crash
+        sys.excepthook, threading.excepthook = prev_sys_hook, prev_thread_hook
+
+    formatted = _safe_log_fields(
+        {"operation": "pause", "source": "Spotify", "text": "secret-user-text", "query": "private"},
+        {"error": "requested_media_source_not_selected", "returncode": 0, "message": "secret-reply"},
+    )
+    assert "operation=pause" in formatted and "source=Spotify" in formatted and "returncode=0" in formatted
+    assert "error=requested_media_source_not_selected" in formatted
+    assert "secret-user-text" not in formatted and "private" not in formatted and "secret-reply" not in formatted
+
+
+def test_media_control_playback_matches_any_active_session_by_source():
+    import threading
+    from poppy.core.media_manager import SessionData
+
+    class FakeSession:
+        def __init__(self):
+            self.paused = False
+
+        async def try_pause_async(self):
+            self.paused = True
+            return True
+
+        def get_playback_info(self):
+            return SimpleNamespace(playback_status=SimpleNamespace(name="PAUSED" if self.paused else "PLAYING"))
+
+    loop = asyncio.new_event_loop()
+    ready = Event()
+
+    def run_loop():
+        asyncio.set_event_loop(loop)
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=run_loop, daemon=True)
+    thread.start()
+    ready.wait(2)
+    try:
+        mgr = MediaManager()
+        mgr._loop = loop
+        mgr._running = True
+        chrome_obj, spotify_obj = FakeSession(), FakeSession()
+        chrome = SessionData(0, chrome_obj, "chrome.exe", "Video", "Channel", "", True)
+        spotify = SessionData(1, spotify_obj, "Spotify.exe", "Song", "Artist", "", True)
+        mgr.sessions = [chrome]
+        mgr._selected_index = 0
+        assert mgr.control_playback("pause", "Spotify", Event()) == {"error": "requested_media_source_not_selected"}
+
+        mgr.sessions = [chrome, spotify]
+        mgr._selected_index = 0
+        res = mgr.control_playback("pause", "Spotify", Event())
+        assert res == {"verified": True, "playing": False}
+        assert spotify_obj.paused and not chrome_obj.paused
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2)
+        loop.close()
