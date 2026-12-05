@@ -388,7 +388,7 @@ class SettingsWindow(QWidget):
                 background: transparent;
                 margin: 2px 0px;
             }
-            QScrollBar::horizontal {
+            QScrollBar:horizontal {
                 height: 0px;
                 border: none;
                 background: transparent;
@@ -601,9 +601,7 @@ class SettingsWindow(QWidget):
         self.combo_style.currentTextChanged.connect(self._on_live_appearance_change)
 
         self.combo_display = QComboBox()
-        self.combo_display.addItem("Primary")
-        for i, s in enumerate(QGuiApplication.screens()):
-            self.combo_display.addItem(f"Display {i + 1} ({s.geometry().width()}x{s.geometry().height()})")
+        self._refresh_displays()
         self.combo_display.currentTextChanged.connect(self._on_live_appearance_change)
 
         row_style = SettingRow("Window style", "Notch sits at the screen edge. Pill leaves a small gap.", self.combo_style)
@@ -1527,6 +1525,20 @@ class SettingsWindow(QWidget):
             self._loading_values = False
         self._update_layout_preview()
 
+    def _refresh_displays(self):
+        current = self.combo_display.currentText()
+        self.combo_display.blockSignals(True)
+        try:
+            self.combo_display.clear()
+            self.combo_display.addItem("Primary")
+            for i, s in enumerate(QGuiApplication.screens()):
+                self.combo_display.addItem(f"Display {i + 1} ({s.geometry().width()}x{s.geometry().height()})")
+            idx = self.combo_display.findText(current)
+            if idx >= 0:
+                self.combo_display.setCurrentIndex(idx)
+        finally:
+            self.combo_display.blockSignals(False)
+
     def _load_control_values(self):
         self.voice_typing.load(self.config.get("dictation", {}))
         self.chk_update_notifications.setChecked(self.config.get("updates", {}).get("automatic", True), animate=False)
@@ -1563,6 +1575,7 @@ class SettingsWindow(QWidget):
         if idx >= 0:
             self.combo_style.setCurrentIndex(idx)
 
+        self._refresh_displays()
         display = app_cfg.get("display", "Primary")
         d_idx = self.combo_display.findText(display)
         if d_idx >= 0:

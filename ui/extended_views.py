@@ -13,7 +13,7 @@ import uuid
 import threading
 
 from PySide6.QtCore import (
-    Qt, QPoint, Signal, QTimer, QEvent, QSize
+    Qt, QPoint, Signal, QTimer, QEvent, QSize, QFileInfo, QSaveFile, QIODevice
 )
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QPainterPath, QCursor,
@@ -21,10 +21,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
-    QLineEdit, QFrame, QApplication, QFileDialog, QMessageBox, QLayout,
+    QLineEdit, QFrame, QApplication, QFileDialog, QFileIconProvider, QMessageBox, QLayout,
     QBoxLayout, QSizePolicy, QListWidget, QListWidgetItem
 )
-from PySide6.QtCore import QSaveFile, QIODevice
 from shiboken6 import isValid
 
 from poppy.ui.theme import contrast_ink, set_widget_style
@@ -706,7 +705,12 @@ class DocsTabView(QWidget):
         r_l.setSpacing(8)
 
         thumb = DraggableThumbnail(size=32, border_radius=6, parent=self)
-        thumb.file_path = file_path
+        icon_pix = QFileIconProvider().icon(QFileInfo(file_path)).pixmap(28, 28)
+        if not icon_pix.isNull():
+            thumb.set_image(file_path, icon_pix)
+        else:
+            thumb.file_path = file_path
+            thumb.setText("PDF")
         r_l.addWidget(thumb)
 
         meta = QVBoxLayout()
@@ -887,7 +891,7 @@ _COMPACT_BTN_STYLE = """
         color: #f8fafc;
     }
     QPushButton:disabled {
-        opacity: 0.45;
+        color: #64748b;
     }
 """
 
@@ -1199,8 +1203,8 @@ class ScreenAnnotationOverlay(QWidget):
         self._close_emitted = False
         self._passing_input = False
         self._wheel_router = None
-        self._modifier_timer = QTimer(self, interval=12)
-        self._modifier_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._modifier_timer = QTimer(self, interval=33)
+        self._modifier_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._modifier_timer.timeout.connect(self._sync_input_mode)
         self._escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self._escape.setContext(Qt.ShortcutContext.ApplicationShortcut)

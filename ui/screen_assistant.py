@@ -98,10 +98,17 @@ class RegionPicker(QDialog):
             if self._origin is not None and self._end is not None:
                 painter.setPen(QPen(QColor("#78ffe2"), 2))
                 painter.drawRect(QRect(self._origin, self._end).normalized())
+            text = ("Click where to scroll · Esc cancels" if self._point else
+                    "Drag over an area · Esc cancels")
+            metrics = painter.fontMetrics()
+            pill_w = metrics.horizontalAdvance(text) + 28
+            pill_h = metrics.height() + 14
+            pill = QRect((self.width() - pill_w) // 2, 14, pill_w, pill_h)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(15, 22, 25, 215))
+            painter.drawRoundedRect(pill, pill_h / 2, pill_h / 2)
             painter.setPen(Qt.GlobalColor.white)
-            painter.drawText(self.rect().adjusted(0, 18, 0, 0), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-                             "Click where to scroll · Esc cancels" if self._point else
-                             "Drag over an area · Esc cancels")
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -118,11 +125,14 @@ class RegionPicker(QDialog):
             return
         scale = self.devicePixelRatioF()
         end = event.position().toPoint()
-        region = QRect(self._origin * scale, end * scale).normalized()
+        pixel_bounds = QRect(0, 0, max(1, round(self.width() * scale)), max(1, round(self.height() * scale)))
+        region = QRect(self._origin * scale, end * scale).normalized().intersected(pixel_bounds)
         self._origin = self._end = None
         self.update()
         if self._point:
-            self.area_selected.emit(QRect(end * scale, end * scale))
+            pt = QPoint(min(max(0, round(end.x() * scale)), pixel_bounds.right()),
+                        min(max(0, round(end.y() * scale)), pixel_bounds.bottom()))
+            self.area_selected.emit(QRect(pt, pt))
         elif region.width() >= 10 and region.height() >= 10:
             self.area_selected.emit(region)
 
@@ -204,7 +214,10 @@ class LiveInk(QWidget):
             if area >= rect.width() * rect.height() / 4:
                 relative = rect.translated(-self._screen.geometry().topLeft())
                 scale = self._screen.devicePixelRatio()
-                return self._screen.name(), QRect(relative.topLeft() * scale, relative.bottomRight() * scale)
+                pixel_bounds = QRect(0, 0, max(1, round(self._screen.geometry().width() * scale)),
+                                     max(1, round(self._screen.geometry().height() * scale)))
+                return self._screen.name(), QRect(
+                    relative.topLeft() * scale, relative.bottomRight() * scale).intersected(pixel_bounds)
         return None
 
 

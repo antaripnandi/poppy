@@ -6,7 +6,7 @@
 ## 1. Project Overview & Philosophy
 - **What Poppy Is:** A top-bezel Dynamic Notch and Productivity Island for Windows 11/10 built with Python 3.11 and Qt 6 (`PySide6`).
 - **Design Metaphor:** Desktop dashboard with direct tabs, separate player/lyrics areas, and selectable layout and appearance modes. See DESIGNS.md.
-- **Appearance:** Preserve all nine layout themes. Home order is customizable per design through Settings' draggable preview and Alt + arrows; validate complete four-card permutations, save on Done and cancel on close. Reuse live widgets so rearranging never loses notes or media state.
+- **Appearance:** `"Soft"` is the active layout theme (legacy `"Classic"` migrates transparently via `normalize_appearance`). Home order is customizable through Settings' draggable preview and Alt + arrows; validate complete four-card permutations, save on Done and cancel on close. Reuse live widgets so rearranging never loses notes or media state.
 - **Senior Developer Decision Ladder (Ponytail Rules):**
   1. **YAGNI First:** Never add scaffolding, speculative abstractions, or unused features.
   2. **Zero Bloat / Zero AI Slop:** No garish border lines, no emojis in code, no bloated external dependencies. Pure stdlib + `PySide6` + `ctypes` Win32 API only.
@@ -20,29 +20,45 @@
 poppy/
 ├── main.py                     # Entry point, single-instance enforcement (QLockFile + QLocalServer), tray icon & app lifecycle
 ├── config.json                 # Persistent JSON settings (themes, notch geometry, enabled tabs, screentime)
-├── requirements.txt           # Minimal dependencies (PySide6, requests, winsdk)
+├── requirements.txt            # Minimal dependencies (PySide6, winsdk, pypresence, psutil, pywin32)
 ├── core/
 │   ├── window.py               # DynamicNotchWindow: Frameless top-docked window, 4-state machine, DWM masking, animations
+│   ├── live_conversation.py    # LiveConversation, LiveTools, LivePlanReview, LiveAccessibility, LiveDesktop, LiveEcho, LiveHistory (Jarvis)
+│   ├── screen_assistant.py     # Gemini visual crop assistant + pointer/scroll verification
+│   ├── dictation_api.py        # Voice typing APIs (dictation_api, dictation_live, dictation_windows)
 │   ├── screentime_manager.py   # ScreenTimeManager: Active foreground app tracking, AFK idle detection, daily goals & streak
-│   ├── lyrics_manager.py       # LyricsManager: LRCLIB API client, parse_lrc parser, fuzzy matching, synced timestamps
-│   ├── system_controls.py      # AudioPeakMeter (Core Audio), volume/brightness wrappers, GSMTC media sessions
+│   ├── lyrics_manager.py       # LyricsManager: Multi-provider lyrics client (Spotify, LRCLIB, NetEase, lyrics.ovh) & LRC parser
+│   ├── media_manager.py        # GSMTC media session tracking, seek smoothing, thumbnail LRU cache
+│   ├── spotify_playback.py     # Spotify OAuth PKCE + Connect playback volume control
+│   ├── app_mixer.py            # Per-app Windows Core Audio session mixer
+│   ├── system_controls.py      # AudioPeakMeter (Core Audio), SystemAudioController, SystemBrightnessController (WMI + DDC/CI)
 │   ├── system_tools.py         # CaffeineManager (SetThreadExecutionState), ScreenSnip, Eyedropper, Workstation Lock
-│   ├── pomodoro_manager.py     # Pomodoro sprint timer state machine (work, short break, long break cycles)
+│   ├── pomodoro.py             # Pomodoro sprint timer state machine (work, short break, long break cycles)
 │   ├── discord_rpc.py          # Minimalist Discord Rich Presence integration
+│   ├── storage.py              # App data paths, atomic writes, DPAPI secret protection
+│   ├── updates.py              # Signed release check via GitHub + SHA-256 verification
 │   └── weather_manager.py      # Lightweight asynchronous weather provider
 ├── ui/
-│   ├── components.py           # Reusable UI primitives: AnimatedTabStrip (RubberSegment), CapsuleSlider,
-│   │                           # SpotifyLyricsWidget, LyricLineWidget, CardFrame, AudioVisualizerBars, IconButton
-│   ├── views.py                # Primary tab views: HomeTabView, MusicTabView (Bento 2-card studio), Calendar, Shelf, Notes
-│   ├── extended_views.py       # Extended modular views: ClipboardTabView, DocsTabView, DesktopsTabView, TimerTabView
-│   ├── settings_window.py      # Dedicated 11-page Settings Window (840x580) with frosted Bento cards and zero-artifact scroll
-│   ├── styles.py               # Theme presets (Graphite, Midnight, Aurora, Ember, Lime, Rose, Pure black) & QSS engine
+│   ├── components.py           # Reusable UI primitives: AnimatedTabStrip, CapsuleSlider, SpotifyLyricsWidget, LyricLineWidget, ToggleSwitch
+│   ├── views.py                # Primary tab views: HomeTabView, MusicTabView, TimerTabView, ShelfTabView, NotesTabView
+│   ├── extended_views.py       # Extended modular views: Calendar, Clipboard, Docs, Desktops, Launcher, ScreenAnnotationOverlay
+│   ├── live_assistant.py       # Jarvis LiveBubble & tool orchestration controller
+│   ├── screen_assistant.py     # ScreenAssistant, RegionPicker, LiveInk, ScreenMarker
+│   ├── dictation.py            # DictationController, pill HUD & dictation_settings
+│   ├── actions.py              # ActionPanel & ActionController
+│   ├── settings_window.py      # Dedicated 12-page Settings Window (860x640) with frosted Bento cards and zero-artifact scroll
+│   ├── styles.py               # Theme presets & QSS engine
+│   ├── theme.py                # Surface tokens, home card order, and Light/Dark stylesheet compiler
 │   └── icons.py                # Fluent icon codepoints and Segoe Fluent font family helpers
-└── tests/
+└── tests/                      # Automated pytest suite (offscreen Qt + Windows service doubles)
+    ├── test_live_assistant.py              # Jarvis Live session, tools, UIA, plan review, permissions
+    ├── test_dictation.py                   # Voice typing protocol, recovery, clipboard safety, cleanup
+    ├── test_screen_assistant.py            # ScreenAssistant capture, highlight, pointer approval
     ├── test_lyrics_and_timeline.py         # LRC parsing, synced lyrics widget, slider scrubbing
     ├── test_screentime_and_animation.py    # Screen time tracking, streak calculation, center-pop geometry
     ├── test_extended_tabs.py               # Extended tabs instantiation, Bento layouts, CapsuleSlider APIs
-    └── test_audit_fixes.py                 # Single-instance enforcement, theme tokens, styling integrity
+    ├── test_audit_fixes.py                 # Single-instance enforcement, theme tokens, styling integrity
+    └── test_audit_regressions.py           # Targeted bug-fix regression suite
 ```
 
 ---

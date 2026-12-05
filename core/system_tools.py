@@ -4,7 +4,7 @@ Native Windows desktop tools: Keep Awake (Caffeine), Screen Color Eyedropper, Sc
 """
 
 import ctypes
-import subprocess
+import os
 
 from PySide6.QtCore import QObject, Qt, QPoint, QRectF, QTimer, Signal
 from PySide6.QtGui import (
@@ -75,12 +75,12 @@ class ColorEyedropperOverlay(QWidget):
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
-        screen = QGuiApplication.primaryScreen()
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         self._pixmap = screen.grabWindow(0)
         self._image = self._pixmap.toImage()
         self.setGeometry(screen.geometry())
 
-        self._pos = QCursor.pos()
+        self._pos = QCursor.pos() - screen.geometry().topLeft()
         self._current_color = QColor(0, 0, 0)
 
     def mouseMoveEvent(self, event):
@@ -195,7 +195,7 @@ class ColorEyedropperOverlay(QWidget):
 def launch_screen_snip():
     """Triggers the native Windows Snipping Tool (Win + Shift + S)."""
     try:
-        subprocess.Popen(["cmd.exe", "/c", "start", "ms-screenclip:"], shell=False)
+        os.startfile("ms-screenclip:")
     except Exception:
         pass
 

@@ -133,8 +133,9 @@ def declarations(tavily, *, app_control=False, planned_only=False):
         "description": tool.description,
         "parameters": {"type": "OBJECT",
                        "properties": {field.rstrip("?"): (
-                           {"type": "STRING", "enum": _ENUM_FIELDS[name, field]} if (name, field) in _ENUM_FIELDS
-                           else {"type": "STRING"}) for field, _ in tool.fields},
+                           {"type": "STRING", "enum": _ENUM_FIELDS[name, field.rstrip("?")]}
+                           if (name, field.rstrip("?")) in _ENUM_FIELDS else {"type": "STRING"})
+                           for field, _ in tool.fields},
                        "required": [field for field, _ in tool.fields if not field.endswith("?")]},
         **({"behavior": "NON_BLOCKING"} if tool.background else {}),
     } for name, tool in available.items() if not planned_only or name in direct] + [{
@@ -351,8 +352,18 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return False
     if advice_or_denial(speech):
         return name in {"get_weather", "search_web", "extract_page"}
-    if re.search(r"\b(?:do not|don't|dont|never|not asking you to)\b", speech.casefold()):
-        return name in {"get_weather", "search_web", "extract_page"}
+    negated = re.search(r"\b(?:do not|don't|dont|never|not asking you to)\b", speech.casefold())
+    if negated:
+        if name in {"insert_text", "sticky_note"}:
+            triggers = _WRITE if name == "insert_text" else (
+                "note this", "make a note", "create a note", "new sticky note",
+                "make a sticky note", "create a sticky note", "write a sticky note")
+            trigger = re.search(r"(?:" + "|".join(re.escape(item) for item in triggers) + r")\b",
+                                speech.casefold())
+            if not (trigger and trigger.start() < negated.start()):
+                return False
+        else:
+            return name in {"get_weather", "search_web", "extract_page"}
     if name == "look_at_screen":
         scope = screen_request(speech)
         return bool(scope and (args["target"] == "window" or args["target"] == scope))
@@ -375,12 +386,26 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return args["detail"] == "text" or (args["detail"] == "document" and said(
             ("whole", "entire", "full", "off screen", "below the fold")))
     if name == "act_in_app":
-        if args.get("operation", "click") != "click":
-            return False
+        operation = args.get("operation", "click")
         label = words(args["label"])
-        return bool(label and re.fullmatch(
-            rf"(?:click|press|select|tap) (?:on )?(?:the )?{re.escape(label)}(?: (?:button|link|menu item))?",
-            command_words(speech)))
+        if not label:
+            return False
+        phrase = command_words(speech)
+        if operation in {"click", "pointer_click"}:
+            return bool(re.fullmatch(
+                rf"(?:click|press|select|tap) (?:on )?(?:the )?{re.escape(label)}(?: (?:button|link|menu item))?",
+                phrase))
+        if operation == "focus":
+            return bool(re.fullmatch(
+                rf"(?:focus|select|click|tap|go to|switch to) (?:on )?(?:the )?{re.escape(label)}"
+                rf"(?: (?:field|box|input|search|search bar|editor|control))?",
+                phrase))
+        if operation == "point":
+            return bool(re.fullmatch(
+                rf"(?:point(?: (?:at|to))?|hover(?: over)?|move (?:the )?(?:mouse|pointer|cursor) to) "
+                rf"(?:the )?{re.escape(label)}(?: (?:button|link|icon|control))?",
+                phrase))
+        return False
     if name == "confirm_click":
         return words(speech) == "confirm click"
     if name == "press_enter":
@@ -448,6 +473,10 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
                 and pointer_matches_destination(speech, direction)
                 and said(("move", "nudge", "put")) and said(("mouse", "pointer", "cursor"))
                 and said(("center", "centre", "middle") if direction == "center" else (direction,)))
+    if name == "pin_avatar":
+        return (said(("pin", "unpin", "move", "put", "follow", "stick", "dock", "park",
+                      "top left", "top right", "bottom left", "bottom right"))
+                and said(("avatar", "poppy", "bubble", "companion", "corner", "follow", "cursor", "mouse")))
     if name == "open_page":
         url = public_url(args["url"])
         explicit = browser_address("open " + url) if url else None
@@ -490,6 +519,22 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         control = (rf"{re.escape(app)}(?:'s|’s)? volume" if app else r"(?:volume|sound|audio)")
         if operation == "set":
             return spoken_level(args.get("level"), speech, control)
+        if operation == "adjust":
+            level = args.get("level", "")
+            if not re.fullmatch(r"[+-](?:[1-9]|1[0-9]|20)", level):
+                return False
+            if app and not mentioned(app, speech):
+                return False
+            if not said(("volume", "sound", "audio", "louder", "quieter", "softer")):
+                return False
+            up = said(("up", "raise", "increase", "louder", "higher", "turn up", "more"))
+            down = said(("down", "lower", "decrease", "quieter", "softer", "turn down", "less"))
+            if level.startswith("+") and (not up or down):
+                return False
+            if level.startswith("-") and (not down or up):
+                return False
+            digits = re.findall(r"\b\d+\b", speech)
+            return not digits or (len(digits) == 1 and int(digits[0]) == abs(int(level)))
         if operation in {"mute", "unmute"}:
             target = (rf"{re.escape(app)}(?: s)?(?: volume| audio| sound)?" if app else
                       r"(?:(?:system|master|output|computer) )?(?:volume|audio|sound)")
@@ -646,10 +691,13 @@ def find_file(folder, name, cancel):
     found = []
     with os.scandir(root) as entries:
         for index, entry in enumerate(entries):
-            if index >= 2000 or cancel.is_set():
+            if cancel.is_set():
                 return None
-            if (Path(entry.name).suffix.casefold() in {".pdf", ".txt", ".md", ".rtf", ".png", ".jpg", ".jpeg",
-                                                      ".webp", ".mp3", ".mp4", ".wav"}
+            if index >= 2000:
+                break
+            if (Path(entry.name).suffix.casefold() in {
+                    ".pdf", ".txt", ".md", ".rtf", ".png", ".jpg", ".jpeg", ".webp",
+                    ".mp3", ".mp4", ".wav", ".docx", ".xlsx", ".pptx", ".csv", ".zip", ".json", ".py", ".log"}
                     and entry.is_file(follow_symlinks=False) and (entry.name.casefold().endswith(name) if name.startswith(".")
                                                                  else name in entry.name.casefold())):
                 found.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.name))

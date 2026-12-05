@@ -83,13 +83,20 @@ class EchoMicrophone:
         self._process = _uia_method(self._dmo, 22, wt.DWORD, wt.DWORD, ct.POINTER(_Output), ct.POINTER(wt.DWORD))
 
     def read(self):
-        _check(_uia_method(self._buffer, 3, wt.DWORD)(self._buffer, 0))
-        output, status = _Output(self._buffer), wt.DWORD()
-        _check(self._process(self._dmo, 0, 1, ct.byref(output), ct.byref(status)))
-        pointer, length = ct.c_void_p(), wt.DWORD()
-        _check(_uia_method(self._buffer, 5, ct.POINTER(ct.c_void_p), ct.POINTER(wt.DWORD))(
-            self._buffer, ct.byref(pointer), ct.byref(length)))
-        return ct.string_at(pointer, min(6400, length.value) & ~1) if pointer and length.value else b""
+        chunks = []
+        set_len = _uia_method(self._buffer, 3, wt.DWORD)
+        get_ptr = _uia_method(self._buffer, 5, ct.POINTER(ct.c_void_p), ct.POINTER(wt.DWORD))
+        for _ in range(8):
+            _check(set_len(self._buffer, 0))
+            output, status = _Output(self._buffer), wt.DWORD()
+            _check(self._process(self._dmo, 0, 1, ct.byref(output), ct.byref(status)))
+            pointer, length = ct.c_void_p(), wt.DWORD()
+            _check(get_ptr(self._buffer, ct.byref(pointer), ct.byref(length)))
+            if pointer and length.value:
+                chunks.append(ct.string_at(pointer, min(6400, length.value) & ~1))
+            if not (output.status & 0x01000000):
+                break
+        return b"".join(chunks)
 
     def close(self):
         self._resources.close()

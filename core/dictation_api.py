@@ -252,7 +252,10 @@ def _request_for(provider, model, stage, audio, text, vocabulary, prompt, *, aud
         boundary = uuid.uuid4().hex
         fields = {"model": model, "response_format": "json", "temperature": "0"}
         if vocabulary:
-            fields["prompt"] = ("Names and terms: " + ", ".join(vocabulary))[:400]
+            safe_vocab = [re.sub(r"[\r\n]+", " ", str(term)).strip() for term in vocabulary]
+            safe_vocab = [term for term in safe_vocab if term]
+            if safe_vocab:
+                fields["prompt"] = ("Names and terms: " + ", ".join(safe_vocab))[:400]
         body = b"".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
                         for name, value in fields.items())
         body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="dictation.wav"\r\n'

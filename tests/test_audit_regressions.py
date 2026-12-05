@@ -349,3 +349,144 @@ def test_screenshot_staging_retries_busy_clipboard_and_accepts_windows_png(monke
     assert len(captured) == 1
     path, staged_image = captured[0]
     assert QImage(path).pixelColor(0, 0) == staged_image.pixelColor(0, 0) == image.pixelColor(0, 0)
+
+
+def test_capsule_slider_and_sticky_image_wa_delete_on_close(audit_app):
+    from PySide6.QtGui import QPixmap
+    from poppy.ui.components import CapsuleSlider
+    from poppy.ui.sticky_note import FloatingStickyImage
+
+    slider = CapsuleSlider()
+    slider.resize(120, 30)
+    slider._update_val_from_x(60.0)
+    pixmap = QPixmap(120, 30)
+    slider.render(pixmap)
+    assert not pixmap.isNull()
+    slider.close()
+
+    img = FloatingStickyImage("")
+    assert img.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    img.close()
+
+
+def test_dictation_strips_crlf_vocabulary_and_netease_omits_cookie(monkeypatch):
+    from poppy.core.dictation_api import _request_for
+    from poppy.core.lyrics_manager import LyricsManager
+
+    _, _, body = _request_for(
+        "groq", "whisper-large-v3", "audio", b"RIFF", "", ["Alice\r\nContent-Disposition: evil"], "",
+    )
+    assert b"\r\nContent-Disposition: evil" not in body
+
+    seen_headers = []
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return b'{"result":{"songs":[]}}'
+
+    mgr = LyricsManager()
+    monkeypatch.setattr(mgr, "_urlopen", lambda req, timeout=4: seen_headers.append(dict(req.header_items())) or FakeResp())
+    mgr._query_netease("Song", "Artist")
+    assert seen_headers and not any(k.casefold() == "cookie" for hdrs in seen_headers for k in hdrs)
+
+
+def test_spotify_volume_coalesces_in_flight_drags_and_screenshot_defers_ignore_reset(audit_app, tmp_path, monkeypatch):
+    from PySide6.QtTest import QTest
+    from poppy.core.spotify_playback import SpotifyPlayback, SCOPES
+    from poppy.tests.test_spotify_playback import authorized, network_for, playback_state
+
+    manager = SpotifyPlayback()
+    authorized(manager)
+    requests = network_for(manager, monkeypatch)
+    manager._received_playback(200, playback_state())
+    assert manager.set_volume("desktop", 25)
+    assert manager.set_volume("desktop", 80)
+    assert len(requests) == 1
+    requests[0].complete(204)
+    assert len(requests) == 2 and "volume_percent=80" in requests[1].request.url().toString()
+    requests[1].complete(204)
+    manager.close()
+
+    img = QImage(16, 16, QImage.Format.Format_RGB32)
+    img.fill(Qt.GlobalColor.blue)
+    png_path = tmp_path / "shot.png"
+    assert img.save(str(png_path), "PNG")
+    watcher = screenshot_watcher.ScreenshotWatcher(shelf_dir=str(tmp_path))
+    monkeypatch.setattr(screenshot_watcher.QApplication, "clipboard",
+                        lambda: SimpleNamespace(setMimeData=lambda _mime: None))
+    assert watcher.copy_image_for_chat(str(png_path))
+    assert watcher._ignore_clipboard is True
+    QTest.qWait(300)
+    assert watcher._ignore_clipboard is False
+    watcher.stop()
+
+
+def test_media_fingerprint_compact_and_spotify_lyrics_token_cached(monkeypatch):
+    from poppy.core.lyrics_manager import LyricsManager
+    from poppy.core.media_manager import SessionData
+
+    mgr = MediaManager()
+    raw = b"\x01\x02" * 50000
+    session = SessionData(
+        index=0, session_obj=None, app_id="spotify.exe", title="Song", artist="Artist",
+        album="Album", is_playing=True, thumbnail_bytes=raw, position_sec=0.0, duration_sec=100.0,
+    )
+    mgr.sessions = [session]
+    fp = mgr._fingerprint(session)
+    assert fp[6] == (len(raw), hash(raw))
+    mgr.stop()
+
+    token_calls = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return json.dumps(self._payload).encode()
+
+    def fake_urlopen(req, timeout=4):
+        url = req.full_url
+        if "get_access_token" in url:
+            token_calls.append(url)
+            return FakeResp({"accessToken": "tok-123", "accessTokenExpirationTimestampMs": 9999999999000})
+        return FakeResp({"tracks": {"items": []}})
+
+    lyrics = LyricsManager()
+    monkeypatch.setattr(lyrics, "_urlopen", fake_urlopen)
+    lyrics._query_spotify("Song One", "Artist", "spdc-abc")
+    lyrics._query_spotify("Song Two", "Artist", "spdc-abc")
+    assert len(token_calls) == 1
+
+
+def test_storage_dpapi_roundtrip_and_settings_refresh_displays(audit_app, monkeypatch):
+    from poppy.core import storage
+    from poppy.ui.settings_window import SettingsWindow
+
+    sealed_cookie = storage.protect_spotify_cookie("cookie-val")
+    assert sealed_cookie and storage.spotify_cookie({"spotify_sp_dc_protected": sealed_cookie}) == "cookie-val"
+    sealed_key = storage.protect_tavily_key("tvly-123")
+    assert sealed_key and storage.tavily_key({"tavily_key_protected": sealed_key}) == "tvly-123"
+
+    settings = SettingsWindow()
+    fake_screens = [
+        SimpleNamespace(geometry=lambda: QRect(0, 0, 1920, 1080)),
+        SimpleNamespace(geometry=lambda: QRect(1920, 0, 2560, 1440)),
+    ]
+    monkeypatch.setattr("poppy.ui.settings_window.QGuiApplication.screens", lambda: fake_screens)
+    settings._refresh_displays()
+    items = [settings.combo_display.itemText(i) for i in range(settings.combo_display.count())]
+    assert items == ["Primary", "Display 1 (1920x1080)", "Display 2 (2560x1440)"]
+    settings.close()

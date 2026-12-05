@@ -6,11 +6,8 @@ Pure Python standard library + Win32 ctypes (zero external dependencies).
 """
 
 import os
-import sys
 import json
-import time
 import datetime
-from pathlib import Path
 import ctypes
 from ctypes import wintypes
 from PySide6.QtCore import QObject, Signal, QTimer

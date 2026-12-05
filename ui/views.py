@@ -268,6 +268,7 @@ class HomeTabView(QWidget):
         l_notes.addLayout(notes_hdr)
 
         self.txt_notes = QTextEdit()
+        self.txt_notes.setAcceptRichText(False)
         self.txt_notes.setMinimumHeight(64)
         self.txt_notes.setPlaceholderText("Write a note")
         set_widget_style(self.txt_notes, """
@@ -1290,6 +1291,8 @@ class MusicTabView(QWidget):
 
     def set_accent(self, accent: str):
         self._accent = accent
+        if hasattr(self, "ring"):
+            self.ring.set_color(accent)
         set_widget_style(self.btn_play, self._play_button_style())
 
     def update_media(self, data: dict):
@@ -1631,6 +1634,8 @@ class TimerTabView(QWidget):
 
     def set_accent(self, accent: str):
         self._accent = accent
+        if hasattr(self, "ring"):
+            self.ring.set_color(accent)
 
     def set_focus_time(self, text: str):
         self.lbl_time.setText(text)
@@ -1983,7 +1988,10 @@ class NotesTabView(QWidget):
             action.triggered.connect(lambda checked=False, key=note["id"]: self.saved_note_requested.emit(key))
         if not menu.actions():
             menu.addAction("No saved floating notes").setEnabled(False)
-        menu.exec(self.btn_saved.mapToGlobal(self.btn_saved.rect().bottomLeft()))
+        try:
+            menu.exec(self.btn_saved.mapToGlobal(self.btn_saved.rect().bottomLeft()))
+        finally:
+            menu.deleteLater()
 
     def _clear_notes(self):
         self.editor.clear()

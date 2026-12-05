@@ -142,6 +142,31 @@ def _get_gpu_utilization() -> int | None:
         return None
 
 
+_DARK_MENU_STYLE = """
+    QMenu {
+        background-color: #181d27;
+        border: none;
+        border-radius: 8px;
+        padding: 4px;
+        color: #f1f5f9;
+        font-size: 11px;
+    }
+    QMenu::item {
+        padding: 6px 18px 6px 10px;
+        border-radius: 4px;
+    }
+    QMenu::item:selected {
+        background-color: rgba(255, 255, 255, 0.1);
+        color: #ffffff;
+    }
+    QMenu::separator {
+        height: 1px;
+        background: rgba(255, 255, 255, 0.08);
+        margin: 4px 6px;
+    }
+"""
+
+
 class DynamicNotchWindow(QWidget):
     PEEK_SIZE = (316, 108)
     # Relative to the drawer duration. The second value is the initial speed
@@ -219,6 +244,7 @@ class DynamicNotchWindow(QWidget):
         self.clip_mgr = ClipboardHistoryManager(parent=self)
         self._is_pinned = False
         self._is_screen_shielded = False
+        self._hidden_for_fullscreen = False
         self._notch_shadow = None
         self._annotation_overlay = None
         self._floating_windows = []
@@ -1025,7 +1051,33 @@ class DynamicNotchWindow(QWidget):
             remaining_ms += (59 - now.second) * 1000
         self._clock_timer.start(remaining_ms)
 
+    def _is_fullscreen_app_active(self) -> bool:
+        if QApplication.platformName() != "windows":
+            return False
+        try:
+            state = ctypes.c_int()
+            if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
+                return False
+            if state.value not in (2, 3, 4):
+                return False
+            fg = ctypes.windll.user32.GetForegroundWindow()
+            if not fg:
+                return False
+            pid = wintypes.DWORD()
+            ctypes.windll.user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+            return pid.value != os.getpid()
+        except Exception:
+            return False
+
     def _update_system_metrics(self, *, visible_only=False):
+        if self._is_fullscreen_app_active():
+            if not self._is_pinned and self.state == NotchState.COLLAPSED and self.isVisible():
+                self._hidden_for_fullscreen = True
+                self.hide()
+        elif self._hidden_for_fullscreen:
+            self._hidden_for_fullscreen = False
+            if not self._shutting_down:
+                self.show()
         if self._appearance.get("mode") == "System" and is_light_theme() != resolve_light_mode("System"):
             self._apply_live_appearance(self._appearance)
         self._sync_system_controls()
@@ -1449,24 +1501,7 @@ class DynamicNotchWindow(QWidget):
 
     def _show_player_dropdown(self):
         menu = QMenu(self)
-        set_widget_style(menu, """
-            QMenu {
-                background-color: #181d27;
-                border: none;
-                border-radius: 8px;
-                padding: 4px;
-                color: #f1f5f9;
-                font-size: 11px;
-            }
-            QMenu::item {
-                padding: 6px 18px 6px 10px;
-                border-radius: 4px;
-            }
-            QMenu::item:selected {
-                background-color: rgba(255, 255, 255, 0.1);
-                color: #ffffff;
-            }
-        """)
+        set_widget_style(menu, _DARK_MENU_STYLE)
         self._add_media_session_actions(menu)
         btn = self.tab_home.btn_player_drop
         pos = btn.mapToGlobal(QPoint(0, btn.height() + 2))
@@ -1492,29 +1527,7 @@ class DynamicNotchWindow(QWidget):
 
     def _show_audio_device_dropdown(self, anchor=None):
         menu = QMenu(self)
-        set_widget_style(menu, """
-            QMenu {
-                background-color: #181d27;
-                border: none;
-                border-radius: 8px;
-                padding: 4px;
-                color: #f1f5f9;
-                font-size: 11px;
-            }
-            QMenu::item {
-                padding: 6px 18px 6px 10px;
-                border-radius: 4px;
-            }
-            QMenu::item:selected {
-                background-color: rgba(255, 255, 255, 0.1);
-                color: #ffffff;
-            }
-            QMenu::separator {
-                height: 1px;
-                background: rgba(255, 255, 255, 0.08);
-                margin: 4px 6px;
-            }
-        """)
+        set_widget_style(menu, _DARK_MENU_STYLE)
         self._add_audio_endpoint_actions(menu)
         btn = anchor or self.tab_home.btn_audio_drop
         pos = btn.mapToGlobal(QPoint(0, btn.height() + 2))
@@ -1554,29 +1567,7 @@ class DynamicNotchWindow(QWidget):
 
     def _show_bluetooth_dropdown(self):
         menu = QMenu(self)
-        set_widget_style(menu, """
-            QMenu {
-                background-color: #181d27;
-                border: none;
-                border-radius: 8px;
-                padding: 4px;
-                color: #f1f5f9;
-                font-size: 11px;
-            }
-            QMenu::item {
-                padding: 6px 18px 6px 10px;
-                border-radius: 4px;
-            }
-            QMenu::item:selected {
-                background-color: rgba(255, 255, 255, 0.1);
-                color: #ffffff;
-            }
-            QMenu::separator {
-                height: 1px;
-                background: rgba(255, 255, 255, 0.08);
-                margin: 4px 6px;
-            }
-        """)
+        set_widget_style(menu, _DARK_MENU_STYLE)
         status = menu.addAction("Looking for Bluetooth devices…")
         status.setEnabled(False)
         separator = menu.addSeparator()
@@ -2409,7 +2400,8 @@ class DynamicNotchWindow(QWidget):
             super().enterEvent(event)
             return
         auto_peek = self.config.get("notch", {}).get("auto_hover_peek", True)
-        if self.state == NotchState.COLLAPSED and auto_peek and not self._pill_level_timer.isActive():
+        if (self.state == NotchState.COLLAPSED and auto_peek and not self._pill_level_timer.isActive()
+                and not self._is_fullscreen_app_active()):
             self._hover_peek_timer.start(140)
         super().enterEvent(event)
 
@@ -2432,7 +2424,7 @@ class DynamicNotchWindow(QWidget):
     def _on_hover_peek_timeout(self):
         auto_peek = self.config.get("notch", {}).get("auto_hover_peek", True)
         if (self.state == NotchState.COLLAPSED and auto_peek and not self._pill_level_timer.isActive()
-                and self._point_on_surface(QCursor.pos())):
+                and self._point_on_surface(QCursor.pos()) and not self._is_fullscreen_app_active()):
             if self.anim.state() == QPropertyAnimation.State.Running:
                 self._hover_peek_timer.start(70)
                 return
@@ -2613,11 +2605,22 @@ class DynamicNotchWindow(QWidget):
            (hasattr(self.tab_music, "vol_slider") and self.tab_music.vol_slider.isSliderDown()):
             return
 
-        windows = (self._settings_window, *self._floating_notes, *self._floating_windows)
+        windows = (self._settings_window, *self._floating_notes, *self._floating_windows, *self._jarvis_windows())
         if any(window is not None and window.isVisible() and window.frameGeometry().contains(position)
                for window in windows):
             return
         self._collapse_to_pill()
+
+    def _jarvis_windows(self):
+        actions = getattr(self, "action_controller", None)
+        if actions is None:
+            return ()
+        live = getattr(actions, "_conversation", None)
+        return (
+            getattr(actions, "_panel", None),
+            getattr(actions, "_assistant", None),
+            getattr(live, "_bubble", None) if live is not None else None,
+        )
 
     def changeEvent(self, event):
         if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "anim"):
@@ -2629,12 +2632,16 @@ class DynamicNotchWindow(QWidget):
                 return
             if not self.isActiveWindow() and self.state == NotchState.EXPANDED:
                 active = QApplication.activeWindow()
-                own_windows = (self._settings_window, self._command_palette, *self._floating_notes, *self._floating_windows)
+                own_windows = (
+                    self._settings_window, self._command_palette,
+                    *self._floating_notes, *self._floating_windows, *self._jarvis_windows(),
+                )
                 if not ((active is not None and active in own_windows) or self._owns_popup(QApplication.activePopupWidget())):
                     self._collapse_to_pill()
         super().changeEvent(event)
 
     def _transition_to(self, new_state: NotchState, target_tab: str = None, *, animate: bool = True):
+        self._hidden_for_fullscreen = False
         if self.state == new_state:
             if target_tab:
                 self._switch_to_tab_by_name(target_tab, animate=False)

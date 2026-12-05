@@ -230,6 +230,7 @@ class ScreenshotWatcher(QObject):
         if not os.path.exists(file_path):
             return False
 
+        copied = False
         try:
             self._ignore_clipboard = True
             cb = QApplication.clipboard()
@@ -242,14 +243,16 @@ class ScreenshotWatcher(QObject):
                     self._last_capture = digest, monotonic()
             mime.setUrls([QUrl.fromLocalFile(file_path)])
             cb.setMimeData(mime)
-
+            copied = True
             return True
         except Exception as e:
-            self._ignore_clipboard = False
             print(f"[Poppy ScreenshotWatcher] Copy for chat failed: {e}")
             return False
         finally:
-            self._ignore_clipboard = False
+            if copied:
+                QTimer.singleShot(250, self._reset_ignore_flag)
+            else:
+                self._ignore_clipboard = False
 
     def _save_image(self, image: QImage) -> str:
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")

@@ -548,6 +548,7 @@ class FloatingStickyImage(QWidget):
             Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
         # Scale initial window to wrap screenshot aspect ratio cleanly without massive black borders
         if not self._pixmap.isNull():

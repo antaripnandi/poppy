@@ -143,6 +143,7 @@ class LiveConversation(QObject):
         self._output_retry_at = 0.0
         self._handle = ""
         self._retries = 0
+        self._pending_responses = []
         self._send_blocked_at = None
         self._sent_pcm = self._received_pcm = 0
         self._sample_timer = QTimer(self, interval=20)
@@ -164,7 +165,7 @@ class LiveConversation(QObject):
         if self._closed:
             return
         socket = self._socket = QWebSocket(parent=self)
-        socket.setMaxAllowedIncomingMessageSize(512 * 1024)
+        socket.setMaxAllowedIncomingMessageSize(4 * 1024 * 1024)
         socket.connected.connect(lambda: self._setup(socket))
         socket.disconnected.connect(lambda: self._lost("disconnected") if socket is self._socket else None)
         socket.errorOccurred.connect(lambda _: self._lost("socket_error") if socket is self._socket else None)
@@ -214,6 +215,7 @@ class LiveConversation(QObject):
     def _event(self, event):
         if "setupComplete" in event:
             self._connect_timer.stop()
+            self._retries = 0
             if self._history and not self._handle:
                 turns = [{"role": role, "parts": [{"text": text}]}
                          for question, answer in self._history
@@ -221,6 +223,12 @@ class LiveConversation(QObject):
                 if not self._send({"clientContent": {"turns": turns, "turnComplete": True}}):
                     return
             self._ready = True
+            if self._pending_responses:
+                pending, self._pending_responses = self._pending_responses, []
+                for index, response in enumerate(pending):
+                    if not self._send({"toolResponse": {"functionResponses": [response]}}):
+                        self._pending_responses = pending[index:] + self._pending_responses
+                        return
             if not self._muted:
                 self._open_mic()
             self.status.emit(self._listen_status())
@@ -230,6 +238,8 @@ class LiveConversation(QObject):
         activity = (event.get("voiceActivity") or {}).get("type")
         if activity in {"ACTIVITY_START", "ACTIVITY_END"}:
             started = activity == "ACTIVITY_START"
+            if started:
+                self._last_activity = time.monotonic()
             if started and self._playing and (self._echo or self._headphones):
                 self._flush_playback()
             self.voice_activity.emit(started)
@@ -240,7 +250,7 @@ class LiveConversation(QObject):
             # Give the current turn a chance to finish before the server closes.
             try:
                 seconds = float(notice.get("timeLeft", "2s").removesuffix("s"))
-                delay = max(100, min(10000, int(seconds * 1000) - 400))
+                delay = max(100, min(55000, int(seconds * 1000) - 1000))
             except (AttributeError, ValueError, OverflowError):
                 delay = 1500
             self._go_away.start(delay)
@@ -282,7 +292,15 @@ class LiveConversation(QObject):
 
     @Slot(object)
     def respond(self, response):
-        return self._ready and self._send({"toolResponse": {"functionResponses": [response]}})
+        if self._closed:
+            return False
+        if not self._ready:
+            if self._socket is not None or self._retry_timer.isActive() or self._handle:
+                if len(self._pending_responses) < 16:
+                    self._pending_responses.append(response)
+                return True
+            return False
+        return self._send({"toolResponse": {"functionResponses": [response]}})
 
     def _open_mic(self):
         if self._mic is None:
@@ -338,7 +356,7 @@ class LiveConversation(QObject):
         if device is None or device.isNull() or not device.isFormatSupported(fmt):
             return False
         self._speaker = QAudioSink(device, fmt, self)
-        self._speaker.setBufferSize(4800)
+        self._speaker.setBufferSize(9600)
         return True
 
     def _queue_audio(self, pcm):
@@ -435,7 +453,8 @@ class LiveConversation(QObject):
         if self._playing:
             self._drain_playback()
             if (self._output is not None and not self._playback
-                    and now - self._last_playback > 0.18 and self._speaker.state().name == "IdleState"):
+                    and now - self._last_playback > 0.18
+                    and self._speaker.state().name in {"IdleState", "StoppedState"}):
                 self._flush_playback()
         if self._mic is None or not self._ready:
             return
@@ -469,7 +488,8 @@ class LiveConversation(QObject):
     @Slot(bytes, object)
     def update_audio_devices(self, input_id, output):
         previous_output = bytes(self._output_device.id()) if self._output_device is not None else b""
-        output_changed = previous_output != bytes(output.id())
+        new_output = bytes(output.id()) if output is not None else b""
+        output_changed = previous_output != new_output
         input_changed = input_id != self._input_id
         restart_input = ((input_changed and (self._input_id or self._mic is None))
                          or (output_changed and not self._headphones and self._mic is not None)
@@ -554,7 +574,9 @@ class LiveConversation(QObject):
         self._closed = True
         self._sample_timer.stop()
         self._retry_timer.stop()
+        self._pending_responses.clear()
         self._disconnect()
+        self._reset_speaker()
         self._key = self._handle = ""
         _LOG.info("Live session ended (%s)", message or "stopped locally")
         self.usage.emit(self._sent_pcm / 32000, self._received_pcm / 48000)

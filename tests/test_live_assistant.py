@@ -1206,3 +1206,82 @@ def test_only_unambiguous_opening_plans_can_skip_network_review():
     assert tools.locally_proven_plan("Could you delete this sentence?", [edit])
     assert not tools.locally_proven_plan("How do I delete this sentence?", [edit])
     assert not tools.locally_proven_plan("Delete it", [edit])
+
+
+def test_reconnect_resets_retries_and_flushes_pending_tool_responses(audit_app, monkeypatch):
+    worker = live.LiveConversation("example", [])
+    worker._started = time.monotonic()
+    worker._retries = 2
+    worker._handle = "resume-handle"
+    sent = []
+    monkeypatch.setattr(worker, "_send", lambda payload: sent.append(payload) or True)
+    monkeypatch.setattr(worker, "_open_mic", lambda: True)
+    assert worker.respond({"id": "call-1", "name": "where_now", "response": {"title": "Docs"}})
+    assert len(worker._pending_responses) == 1
+    worker._event({"setupComplete": {}})
+    assert worker._retries == 0
+    assert worker._pending_responses == []
+    assert sent == [{"toolResponse": {"functionResponses": [{"id": "call-1", "name": "where_now", "response": {"title": "Docs"}}]}}]
+    worker.update_audio_devices(b"", None)
+
+
+def test_local_permission_supports_adjust_pin_act_operations_and_quoted_negations():
+    options = {"prior_urls": set(), "prior_file": None}
+    specs = {entry["name"]: entry for entry in tools.declarations("", app_control=True)}
+    assert specs["act_in_app"]["parameters"]["properties"]["operation"]["enum"] == [
+        "click", "focus", "point", "pointer_click",
+    ]
+    assert tools.local_permission("system_volume", {"operation": "adjust", "level": "+5"},
+                                  "Turn up the volume a little", **options)
+    assert tools.local_permission("system_volume", {"operation": "adjust", "level": "-10"},
+                                  "Lower Spotify volume by 10%", **options)
+    assert not tools.local_permission("system_volume", {"operation": "set", "level": "10"},
+                                      "Lower the volume by 10%", **options)
+    assert tools.local_permission("pin_avatar", {"corner": "top-right"},
+                                  "Pin Poppy avatar to top right corner", **options)
+    assert tools.local_permission("act_in_app", {"label": "Search", "operation": "focus"},
+                                  "Focus the Search box", **options)
+    assert tools.local_permission("act_in_app", {"label": "Close", "operation": "point"},
+                                  "Point at the Close button", **options)
+    assert tools.local_permission("insert_text", {"text": "don't forget the charger"},
+                                  "Write don't forget the charger", **options)
+    assert not tools.local_permission("insert_text", {"text": "hello"}, "Don't write hello", **options)
+
+
+def test_find_file_past_2000_entries_and_uia_editor_multiline(tmp_path, monkeypatch):
+    from win32com.shell import shell
+
+    (tmp_path / "0000_report.pdf").write_bytes(b"%PDF")
+    for idx in range(2005):
+        (tmp_path / f"filler_{idx:04d}.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(shell, "SHGetKnownFolderPath", lambda *_: str(tmp_path))
+    found = tools.find_file("downloads", "report", Event())
+    assert found is not None and found.name == "0000_report.pdf"
+
+    target = ("uia", 42, ("id",))
+    state = {"text": ""}
+    editor = desktop.Editor(target, (42, 99), "Notes", "", (0, 0))
+    monkeypatch.setattr(desktop, "foreground_window", lambda: (42, 99))
+    monkeypatch.setattr(desktop, "_focused_editor",
+                        lambda: desktop.Editor(target, (42, 99), "Notes", state["text"],
+                                               (len(state["text"]), len(state["text"]))))
+    monkeypatch.setattr(desktop, "_replace_accessible",
+                        lambda _ed, start, end, text, _before, _cancel:
+                        state.__setitem__("text", state["text"][:start] + text + state["text"][end:]) or True)
+    result, _ = desktop.write_editor("insert_text", "line 1\nline 2", None, target[:2], None, None, Event())
+    assert result["verified"] and state["text"] == "line 1\nline 2"
+
+
+def test_live_bubble_missing_screen_and_brightness_status_reset(audit_app, monkeypatch):
+    parent, controller = _controller()
+    bubble = controller._bubble
+    bubble.present()
+    monkeypatch.setattr(bubble, "screen", lambda: None)
+    monkeypatch.setattr(live_assistant.QGuiApplication, "primaryScreen", lambda: None)
+    bubble._resize_about_avatar(160)
+    controller._display_status = "Adjusting brightness"
+    call = live_assistant.Call("b1", "system_brightness", {"level": "50"}, Event(), time.monotonic() + 5)
+    controller._result(call, {"verified": True, "percent": 50})
+    assert controller._display_status == "Listening"
+    controller.hang_up()
+    parent.close()

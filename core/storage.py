@@ -40,50 +40,48 @@ def write_json(path: Path, content):
     write_text(path, json.dumps(content, ensure_ascii=False, indent=2))
 
 
-def protect_spotify_cookie(cookie: str) -> str:
-    if not cookie:
+def _dpapi_protect(value: str, description: str, encoding: str, error_msg: str) -> str:
+    if not value:
         return ""
+    from pywintypes import error as WindowsError
+
     try:
         import win32crypt
-        blob = win32crypt.CryptProtectData(cookie.encode("utf-8"), "Poppy Spotify lyrics", None, None, None, 1)
+        blob = win32crypt.CryptProtectData(value.encode(encoding), description, None, None, None, 1)
         return base64.b64encode(blob).decode("ascii")
-    except Exception:
-        raise OSError("Windows could not protect the Spotify cookie.") from None
+    except (OSError, ValueError, UnicodeError, WindowsError):
+        raise OSError(error_msg) from None
+
+
+def _dpapi_unprotect(encoded: str, encoding: str) -> str:
+    if not encoded:
+        return ""
+    from pywintypes import error as WindowsError
+
+    try:
+        import win32crypt
+        blob = base64.b64decode(encoded, validate=True)
+        return win32crypt.CryptUnprotectData(blob, None, None, None, 1)[1].decode(encoding) if blob else ""
+    except (OSError, ValueError, TypeError, UnicodeError, WindowsError):
+        return ""
+
+
+def protect_spotify_cookie(cookie: str) -> str:
+    return _dpapi_protect(cookie, "Poppy Spotify lyrics", "utf-8", "Windows could not protect the Spotify cookie.")
 
 
 def protect_tavily_key(key: str) -> str:
-    if not key:
-        return ""
-    from pywintypes import error as WindowsError
-
-    try:
-        import win32crypt
-        blob = win32crypt.CryptProtectData(key.encode("ascii"), "Poppy web research", None, None, None, 1)
-        return base64.b64encode(blob).decode("ascii")
-    except (OSError, ValueError, WindowsError):
-        raise OSError("Windows could not protect the Tavily key.") from None
+    return _dpapi_protect(key, "Poppy web research", "ascii", "Windows could not protect the Tavily key.")
 
 
 def tavily_key(settings: dict) -> str:
-    from pywintypes import error as WindowsError
-
-    try:
-        import win32crypt
-        blob = base64.b64decode(settings.get("tavily_key_protected", ""), validate=True)
-        return win32crypt.CryptUnprotectData(blob, None, None, None, 1)[1].decode("ascii") if blob else ""
-    except (OSError, ValueError, TypeError, WindowsError):
-        return ""
+    return _dpapi_unprotect(settings.get("tavily_key_protected", ""), "ascii")
 
 
 def spotify_cookie(media: dict) -> str:
     encoded = media.get("spotify_sp_dc_protected")
     if encoded:
-        try:
-            import win32crypt
-            _, value = win32crypt.CryptUnprotectData(base64.b64decode(encoded, validate=True), None, None, None, 1)
-            return value.decode("utf-8")
-        except Exception:
-            return ""
+        return _dpapi_unprotect(encoded, "utf-8")
     return media.get("spotify_sp_dc", "") or ""
 
 

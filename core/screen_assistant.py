@@ -7,7 +7,7 @@ import os
 
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QRect, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from poppy.core.dictation_api import _provider_request, _result
 from poppy.core.dictation_windows import _Input, _MouseInput, _user32
@@ -75,9 +75,16 @@ def question_payload(question, image=None, history=()):
         encoded = QByteArray()
         buffer = QBuffer(encoded)
         buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        mime = "image/png"
         if not image.save(buffer, "PNG"):
             raise ValueError("Unable to encode the selected area.")
-        parts.append({"inlineData": {"mimeType": "image/png",
+        if encoded.size() > 512 * 1024:
+            jpeg_bytes = QByteArray()
+            jpeg_buf = QBuffer(jpeg_bytes)
+            jpeg_buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            if image.save(jpeg_buf, "JPEG", 85):
+                encoded, mime = jpeg_bytes, "image/jpeg"
+        parts.append({"inlineData": {"mimeType": mime,
                                     "data": base64.b64encode(bytes(encoded)).decode("ascii")}})
     contents = []
     for prior_question, prior_answer in history:
@@ -157,7 +164,7 @@ class AssistantRequest(QObject):
         turn, self._turn = self._turn, None
         self._deadline.stop()
         status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-        if status == 200 and reply.bytesAvailable() <= _RESPONSE_LIMIT:
+        if reply.error() == QNetworkReply.NetworkError.NoError and status == 200 and reply.bytesAvailable() <= _RESPONSE_LIMIT:
             try:
                 raw = _result("gemini", "answer", json.loads(bytes(reply.readAll())))
                 answer, box = parse_answer(raw)

@@ -429,3 +429,23 @@ def test_follow_up_sends_previous_text_turn_with_roles():
         {"role": "model", "parts": [{"text": "Namaste."}]},
         {"role": "user", "parts": [{"text": "And Bengali?"}]},
     ]
+
+
+def test_large_screenshot_falls_back_to_jpeg_when_png_exceeds_limit():
+    image = QImage(900, 900, QImage.Format.Format_RGB32)
+    bits = image.bits()
+    # Pseudo-random bytes so PNG exceeds 512 KB while JPEG compresses compactly.
+    raw = bytearray(len(bits))
+    state = 123456789
+    for idx in range(0, len(raw), 4):
+        state = (1103515245 * state + 12345) & 0x7fffffff
+        raw[idx] = state & 0xff
+        raw[idx + 1] = (state >> 8) & 0xff
+        raw[idx + 2] = (state >> 16) & 0xff
+        raw[idx + 3] = 255
+    bits[:] = raw
+    payload = question_payload("What is this?", image)
+    inline = payload["contents"][0]["parts"][1]["inlineData"]
+    assert inline["mimeType"] == "image/jpeg"
+    decoded = QImage.fromData(base64.b64decode(inline["data"]))
+    assert decoded.size() == image.size()

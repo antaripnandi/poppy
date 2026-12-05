@@ -85,6 +85,7 @@ class LyricsManager(QObject):
         self._last_lrclib_request = 0
         self._host_backoff = {}
         self._miss_cache = {}
+        self._spotify_token = None
         self._delivered_key = None
         self._scheduled_request = None
         self._request_timer = QTimer(self)
@@ -360,18 +361,28 @@ class LyricsManager(QObject):
     def _query_spotify(self, title: str, artist: str, sp_dc: str, *, duration=0) -> dict | None:
         """Fetch official synchronized lyrics from Spotify's internal Color Lyrics endpoint."""
         try:
-            # 1. Get access token from sp_dc cookie
-            token_url = "https://open.spotify.com/get_access_token?reason=transport&productType=web-player"
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            }
-            req = urllib.request.Request(token_url, headers=headers)
-            req.add_unredirected_header("Cookie", f"sp_dc={sp_dc.strip()}")
-            with self._urlopen(req, timeout=4) as res:
-                tdata = json.loads(res.read().decode("utf-8"))
-                token = tdata.get("accessToken")
-                if not token:
-                    return None
+            user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            sp_dc_clean = sp_dc.strip()
+            token = None
+            with self._lock:
+                if self._spotify_token is not None:
+                    cached_cookie, cached_token, expires_at = self._spotify_token
+                    if cached_cookie == sp_dc_clean and time.time() < expires_at - 60:
+                        token = cached_token
+            if token is None:
+                # 1. Get access token from sp_dc cookie
+                token_url = "https://open.spotify.com/get_access_token?reason=transport&productType=web-player"
+                req = urllib.request.Request(token_url, headers={"User-Agent": user_agent})
+                req.add_unredirected_header("Cookie", f"sp_dc={sp_dc_clean}")
+                with self._urlopen(req, timeout=4) as res:
+                    tdata = json.loads(res.read().decode("utf-8"))
+                    token = tdata.get("accessToken")
+                    if not token:
+                        return None
+                    exp_ms = tdata.get("accessTokenExpirationTimestampMs")
+                    expires_at = (float(exp_ms) / 1000.0) if isinstance(exp_ms, (int, float)) else (time.time() + 1800)
+                    with self._lock:
+                        self._spotify_token = (sp_dc_clean, token, expires_at)
 
             clean_title = self._clean_title(title) or title
             clean_artist = re.sub(r'\(.*?\)|\[.*?\]', '', artist).strip() or artist
@@ -380,7 +391,7 @@ class LyricsManager(QObject):
             q = urllib.parse.quote(f"{clean_title} {clean_artist}")
             s_url = f"https://api.spotify.com/v1/search?q={q}&type=track&limit=5"
             s_req = urllib.request.Request(s_url, headers={
-                "User-Agent": headers["User-Agent"]
+                "User-Agent": user_agent
             })
             s_req.add_unredirected_header("Authorization", f"Bearer {token}")
             with self._urlopen(s_req, timeout=4) as s_res:
@@ -397,7 +408,7 @@ class LyricsManager(QObject):
             lyr_url = f"https://spclient.wg.spotify.com/color-lyrics/v2/track/{track_id}?format=json&vocalRemoval=false"
             lyr_req = urllib.request.Request(lyr_url, headers={
                 "App-Platform": "WebPlayer",
-                "User-Agent": headers["User-Agent"]
+                "User-Agent": user_agent
             })
             lyr_req.add_unredirected_header("Authorization", f"Bearer {token}")
             with self._urlopen(lyr_req, timeout=4) as lyr_res:
@@ -437,7 +448,6 @@ class LyricsManager(QObject):
 
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-            "Cookie": "NMTID=00OAVK3xqDG726ITU6jopU6jF2yMk0AAAGCO8l1BA;"
         }
 
         for q in queries:

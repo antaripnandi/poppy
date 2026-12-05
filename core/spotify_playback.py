@@ -35,6 +35,7 @@ class SpotifyPlayback(QObject):
         self.device = {}
         self._reply = None
         self._pending = None
+        self._queued_volume = None
         self._blocked_until = 0
         self._device_available = True
         self._readback_target = None
@@ -195,6 +196,7 @@ class SpotifyPlayback(QObject):
 
     def _cancel_request(self):
         self._pending = None
+        self._queued_volume = None
         if self._reply is not None:
             reply, self._reply = self._reply, None
             reply.abort()
@@ -231,6 +233,10 @@ class SpotifyPlayback(QObject):
         except (ValueError, UnicodeError):
             status, data = 0, {}
         callback(status, data, reply)
+        if not self._closed and self._reply is None and self._queued_volume is not None:
+            device_id, level = self._queued_volume
+            self._queued_volume = None
+            self.set_volume(device_id, level)
 
     def _received_tokens(self, status, data, client_id):
         self._auth_exchange = False
@@ -347,12 +353,15 @@ class SpotifyPlayback(QObject):
         self._report(text)
 
     def set_volume(self, device_id, level):
-        if (self._closed or not self.connected or self._reply is not None or self.connecting
+        if (self._closed or not self.connected or self.connecting
                 or time.time() < self._blocked_until
                 or self.device.get("id") != device_id or not self.can_set_volume):
             return False
         if type(level) is not int or not 0 <= level <= 100:
             return False
+        if self._reply is not None:
+            self._queued_volume = (device_id, level)
+            return True
         url = _API + "/volume?" + urlencode({"volume_percent": level, "device_id": device_id})
 
         def written(status, data):

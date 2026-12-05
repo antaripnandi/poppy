@@ -156,8 +156,9 @@ class ToggleSwitch(QWidget):
         painter.setBrush(QBrush(thumb_color))
         painter.drawEllipse(QRectF(self._thumb_pos, 2.0, thumb_d, thumb_d))
         if keyboard_focused(self):
-            painter.setBrush(QColor("#34414a"))
-            painter.drawEllipse(QRectF(self._thumb_pos + thumb_d / 2 - 2, h / 2 - 2, 4, 4))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#34414a" if is_light_theme() else "#d6e2dc"), 1.5))
+            painter.drawRoundedRect(QRectF(0.75, 0.75, w - 1.5, h - 1.5), r, r)
 
 
 class SettingRow(QWidget):
@@ -1000,7 +1001,7 @@ class CapsuleSlider(QSlider):
 
     def _update_val_from_x(self, x: float):
         w = max(1.0, float(self.width()))
-        if self._compact_track or current_layout() in TRACK_LAYOUTS:
+        if self._compact_track:
             x -= 32
             w = max(1.0, w - 80)
         pct = max(0.0, min(1.0, x / w))
@@ -1012,7 +1013,7 @@ class CapsuleSlider(QSlider):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = float(self.width()), float(self.height())
-        if self._compact_track or current_layout() in TRACK_LAYOUTS:
+        if self._compact_track:
             self._paint_track_control(painter, w, h)
             return
         r = h / 2.0
@@ -1340,25 +1341,10 @@ class LyricLineWidget(QFrame):
                     background: transparent;
                     border: none;
                 }
-            """)
-
-    def enterEvent(self, event):
-        super().enterEvent(event)
-        if not self._is_active:
-            set_widget_style(self._lbl, """
-                QLabel {
-                    color: rgba(255, 255, 255, 0.85);
-                    font-size: 15px;
-                    font-weight: 700;
-                    background: transparent;
-                    border: none;
+                QLabel:hover {
+                    color: rgba(255, 255, 255, 0.88);
                 }
             """)
-
-    def leaveEvent(self, event):
-        super().leaveEvent(event)
-        if not self._is_active:
-            self.update_style()
 
 
 class SpotifyLyricsWidget(QFrame):

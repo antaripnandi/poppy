@@ -203,7 +203,9 @@ class MediaManager(QObject):
                 # Cache and load thumbnail with bounded LRU eviction
                 cache_key = (app_id, title, artist, album)
                 thumb_bytes = self._thumb_cache.get(cache_key)
-                if thumb_bytes is None and props and props.thumbnail:
+                if thumb_bytes is not None:
+                    self._thumb_cache.move_to_end(cache_key)
+                elif props and props.thumbnail:
                     thumb_bytes = await self._read_stream(props.thumbnail)
                     if thumb_bytes:
                         if len(self._thumb_cache) >= self._max_cache_size:
@@ -332,8 +334,9 @@ class MediaManager(QObject):
             self.sessions_updated.emit([item.to_dict() for item in self.sessions], self._selected_index)
 
     def _fingerprint(self, session):
+        thumb_key = (len(session.thumbnail_bytes), hash(session.thumbnail_bytes)) if session.thumbnail_bytes else None
         return (len(self.sessions), self._selected_index, session.app_id, session.title,
-                session.artist, session.album, session.thumbnail_bytes, session.is_playing, session.can_seek)
+                session.artist, session.album, thumb_key, session.is_playing, session.can_seek)
 
     def get_sessions(self) -> list[dict]:
         """Returns list of currently active media sessions as dicts."""
@@ -458,7 +461,7 @@ class MediaManager(QObject):
             if operation in {"next", "previous"}:
                 async def metadata():
                     item = await session.try_get_media_properties_async()
-                    return (item.title, item.artist)
+                    return (item.title, item.artist) if item else ("", "")
 
                 before = await metadata()
                 if cancel.is_set():
@@ -482,7 +485,8 @@ class MediaManager(QObject):
             for _ in range(8):
                 if cancel.is_set():
                     return {"error": "cancelled"}
-                state = session.get_playback_info().playback_status.name
+                info = session.get_playback_info()
+                state = info.playback_status.name if info else ""
                 if operation == "status" or state in expected:
                     return {"verified": True, "playing": state == "PLAYING"}
                 await asyncio.sleep(0.1)

@@ -229,6 +229,63 @@ class SystemAudioController:
         return not curr
 
 
+class _PHYSICAL_MONITOR(ctypes.Structure):
+    _fields_ = [
+        ("hPhysicalMonitor", wintypes.HANDLE),
+        ("szPhysicalMonitorDescription", wintypes.WCHAR * 128),
+    ]
+
+
+def _ddcci_brightness(level=None):
+    """Read or set external display brightness via Windows DDC/CI (dxva2)."""
+    try:
+        import win32api
+
+        dxva2 = ctypes.WinDLL("dxva2", winmode=0x00000800)
+    except Exception:
+        return None
+    dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.argtypes = (wintypes.HMONITOR, POINTER(wintypes.DWORD))
+    dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR.restype = wintypes.BOOL
+    dxva2.GetPhysicalMonitorsFromHMONITOR.argtypes = (wintypes.HMONITOR, wintypes.DWORD, POINTER(_PHYSICAL_MONITOR))
+    dxva2.GetPhysicalMonitorsFromHMONITOR.restype = wintypes.BOOL
+    dxva2.GetMonitorBrightness.argtypes = (
+        wintypes.HANDLE, POINTER(wintypes.DWORD), POINTER(wintypes.DWORD), POINTER(wintypes.DWORD),
+    )
+    dxva2.GetMonitorBrightness.restype = wintypes.BOOL
+    dxva2.SetMonitorBrightness.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    dxva2.SetMonitorBrightness.restype = wintypes.BOOL
+    dxva2.DestroyPhysicalMonitors.argtypes = (wintypes.DWORD, POINTER(_PHYSICAL_MONITOR))
+    dxva2.DestroyPhysicalMonitors.restype = wintypes.BOOL
+    try:
+        monitors = win32api.EnumDisplayMonitors()
+    except Exception:
+        return None
+    readings = []
+    for hmon, _, _ in monitors:
+        count = wintypes.DWORD()
+        if not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(wintypes.HMONITOR(int(hmon)), byref(count)) or not count.value:
+            continue
+        arr = (_PHYSICAL_MONITOR * count.value)()
+        if not dxva2.GetPhysicalMonitorsFromHMONITOR(wintypes.HMONITOR(int(hmon)), count.value, arr):
+            continue
+        try:
+            for idx in range(count.value):
+                handle = arr[idx].hPhysicalMonitor
+                lo, cur, hi = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+                if not dxva2.GetMonitorBrightness(handle, byref(lo), byref(cur), byref(hi)):
+                    continue
+                span = max(1, hi.value - lo.value)
+                if level is not None:
+                    target = lo.value + round((max(0, min(100, level)) / 100.0) * span)
+                    if dxva2.SetMonitorBrightness(handle, target):
+                        readings.append(max(0, min(100, round(((target - lo.value) / span) * 100))))
+                else:
+                    readings.append(max(0, min(100, round(((cur.value - lo.value) / span) * 100))))
+        finally:
+            dxva2.DestroyPhysicalMonitors(count.value, arr)
+    return round(sum(readings) / len(readings)) if readings else None
+
+
 class SystemBrightnessController(QObject):
     """Coalesce WMI reads and writes off the Qt event thread."""
 
@@ -289,6 +346,8 @@ class SystemBrightnessController(QObject):
                                 params.Properties_.Item("Brightness").Value = level
                                 monitor.ExecMethod_("WmiSetBrightness", params)
                         value = next((int(m.CurrentBrightness) for m in wmi.InstancesOf("WmiMonitorBrightness")), None)
+                    if value is None:
+                        value = _ddcci_brightness(target[0] if target is not None else None)
                 except Exception:
                     pass
                 with self._lock:

@@ -1,9 +1,11 @@
 """Mirror Windows brightness and volume feedback in the compact pill."""
 
+import atexit
 import ctypes
 from ctypes import wintypes
 from time import monotonic
 from uuid import UUID
+import weakref
 
 from PySide6.QtCore import QTimer
 
@@ -44,6 +46,7 @@ class BrightnessFlyout:
         self._last_shown = float("-inf")
         self._callback = _WIN_EVENT(self._window_event)
         self._key_callback = _KEY_EVENT(self._keyboard_event)
+        self._exit_cleanup = None
 
     def start(self, hwnd):
         if not hasattr(self._user32, "GetWindowBand"):
@@ -55,6 +58,19 @@ class BrightnessFlyout:
         self._gdi32.CreateRectRgn.restype = wintypes.HRGN
         self._hook = self._user32.SetWinEventHook(_CREATE, _SHOW, None, self._callback, 0, 0, 2)
         if self._hook:
+            if self._exit_cleanup is None:
+                ref = weakref.ref(self)
+
+                def _cleanup():
+                    obj = ref()
+                    if obj is not None:
+                        try:
+                            obj._restore_indicator()
+                        except Exception:
+                            pass
+
+                self._exit_cleanup = _cleanup
+                atexit.register(_cleanup)
             self._notification = self._user32.RegisterPowerSettingNotification(
                 hwnd, ctypes.create_string_buffer(_BRIGHTNESS_GUID), 0)
             self.refresh_volume()
@@ -68,6 +84,9 @@ class BrightnessFlyout:
                 self._key_hook = self._user32.SetWindowsHookExW(13, self._key_callback, kernel.GetModuleHandleW(None), 0)
 
     def close(self):
+        if self._exit_cleanup is not None:
+            atexit.unregister(self._exit_cleanup)
+            self._exit_cleanup = None
         self._volume_timer.stop()
         self._volume_window = None
         if self._key_hook:

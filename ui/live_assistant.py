@@ -150,7 +150,11 @@ class LiveBubble(CursorBubble):
         self.content.addLayout(head)
         self._chip = QFrame()
         self._chip.setObjectName("liveCaptionChip")
-        set_widget_style(self._chip, "QFrame#liveCaptionChip { background: rgba(26, 23, 27, 235); border-radius: 10px; }")
+        set_widget_style(
+            self._chip,
+            "QFrame#liveCaptionChip { background: rgba(26, 23, 27, 0.92); "
+            "border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 10px; }",
+        )
         chip_layout = QVBoxLayout(self._chip)
         chip_layout.setContentsMargins(10, 5, 10, 5)
         chip_layout.setSpacing(3)
@@ -235,10 +239,12 @@ class LiveBubble(CursorBubble):
         offset = (self.width() - width) / 2
         self.setFixedWidth(width)
         if self.isVisible():
-            bounds = self.screen().availableGeometry()
-            x = min(max(self.x() + offset, bounds.left()), bounds.right() + 1 - width)
-            self._position = QPointF(x, self.y())
-            self.move(self._position.toPoint())
+            screen = self.screen() or QGuiApplication.primaryScreen()
+            if screen is not None:
+                bounds = screen.availableGeometry()
+                x = min(max(self.x() + offset, bounds.left()), bounds.right() + 1 - width)
+                self._position = QPointF(x, self.y())
+                self.move(self._position.toPoint())
 
     def fit(self):
         self.content.invalidate()
@@ -1456,7 +1462,7 @@ class LiveAssistant(QObject):
                 self._feedback = feedback
                 self._feedback_timer.start()
                 self._bubble.show_status(feedback)
-            if (self._display_status in {"Working", "Checking request", "Searching"}
+            if (self._display_status in {"Working", "Checking request", "Searching", "Adjusting brightness"}
                     and not self._plan and not any(not job.cancelled.is_set() for job in self._jobs.values())):
                 self._status("Listening")
             response = {"id": call.id, "name": call.name, "response": result}

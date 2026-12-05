@@ -247,4 +247,9 @@ QScrollBar::handle:vertical:hover {{
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
     height: 0px;
 }}
+
+QScrollBar::corner {{
+    background: transparent;
+    border: none;
+}}
 """

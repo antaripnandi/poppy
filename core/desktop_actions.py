@@ -19,12 +19,20 @@ _BROWSERS = frozenset({"dia.exe", "chrome.exe", "brave.exe", "msedge.exe", "fire
 
 def shell_app(name):
     """Resolve one of the supplied display names in a single AppsFolder scan."""
+    import pythoncom
     from pywintypes import com_error
     from win32com.client import Dispatch
 
     names = (name,) if isinstance(name, str) else name
     matches = {alias: [] for alias in names}
+    initialized = False
+    folder = None
     try:
+        try:
+            pythoncom.CoInitialize()
+            initialized = True
+        except pythoncom.com_error:
+            pass
         folder = Dispatch("Shell.Application").NameSpace("shell:AppsFolder")
         if folder is None:
             return None
@@ -35,6 +43,10 @@ def shell_app(name):
                 matching.append((label, item.Path))
     except com_error:
         return None
+    finally:
+        folder = None
+        if initialized:
+            pythoncom.CoUninitialize()
     for matching in matches.values():
         if len(matching) == 1 and matching[0][1]:
             label, app_id = matching[0]
@@ -47,10 +59,18 @@ def launch_app(command):
     if not command.startswith(prefix):
         os.startfile(command)
         return
+    import pythoncom
     from pywintypes import com_error
     from win32com.client import Dispatch
 
+    initialized = False
+    folder = item = None
     try:
+        try:
+            pythoncom.CoInitialize()
+            initialized = True
+        except pythoncom.com_error:
+            pass
         folder = Dispatch("Shell.Application").NameSpace("shell:AppsFolder")
         item = folder.ParseName(command.removeprefix(prefix)) if folder is not None else None
         if item is None:
@@ -58,6 +78,10 @@ def launch_app(command):
         item.InvokeVerb("open")
     except com_error as error:
         raise OSError("Windows did not launch the packaged app.") from error
+    finally:
+        item = folder = None
+        if initialized:
+            pythoncom.CoUninitialize()
 
 
 def foreground_window():

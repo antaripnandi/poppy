@@ -33,6 +33,14 @@ class AnnotationWheel:
         user32.WindowFromPoint.restype = wintypes.HWND
         user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
         user32.GetAncestor.restype = wintypes.HWND
+        user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+        user32.GetCursorPos.restype = wintypes.BOOL
+        user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+        user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetWindow.restype = wintypes.HWND
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindowVisible.restype = wintypes.BOOL
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         self._win = user32
 
@@ -58,17 +66,40 @@ class AnnotationWheel:
         point = wintypes.POINT()
         if not delta or not self._win.GetCursorPos(ctypes.byref(point)):
             return False
-        return self._post_wheel(point, _HORIZONTAL_WHEEL if horizontal else _WHEEL, (delta & 0xffff) << 16)
+        return self._post_wheel(point, _HORIZONTAL_WHEEL if horizontal else _WHEEL, (delta & 0xffff) << 16,
+                                skip_canvas=True)
 
-    def _post_wheel(self, point, message, distance):
+    def _window_beneath_canvas(self, point):
+        hwnd = self._win.GetWindow(self._canvas, 2)  # GW_HWNDNEXT
+        for _ in range(256):
+            if not hwnd:
+                return None
+            if hwnd not in (self._canvas, self._toolbar) and self._win.IsWindowVisible(hwnd):
+                rect = wintypes.RECT()
+                if (self._win.GetWindowRect(hwnd, ctypes.byref(rect))
+                        and rect.left <= point.x < rect.right and rect.top <= point.y < rect.bottom):
+                    return hwnd
+            hwnd = self._win.GetWindow(hwnd, 2)
+        return None
+
+    def _post_wheel(self, point, message, distance, *, skip_canvas=False):
         bounds = wintypes.RECT()
         if not self._win.GetWindowRect(self._canvas, ctypes.byref(bounds)):
             return False
         if not (bounds.left <= point.x < bounds.right and bounds.top <= point.y < bounds.bottom):
             return False
         target = self._win.WindowFromPoint(point)
-        if not target or self._win.GetAncestor(target, 2) in (self._canvas, self._toolbar):
+        if not target:
             return False
+        owner = self._win.GetAncestor(target, 2)
+        if owner == self._toolbar:
+            return False
+        if owner == self._canvas:
+            if not skip_canvas:
+                return False
+            target = self._window_beneath_canvas(point)
+            if not target:
+                return False
         flags = 0
         for key, mask in _WHEEL_KEYS:
             if self._win.GetAsyncKeyState(key) & 0x8000:

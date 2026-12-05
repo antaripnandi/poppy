@@ -102,7 +102,21 @@ def _activate(window):
         try:
             win32gui.SetForegroundWindow(hwnd)
         except WindowsError:
-            return False
+            pass
+    if foreground_window() != window:
+        fg = win32gui.GetForegroundWindow()
+        fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+        cur_tid = ct.windll.kernel32.GetCurrentThreadId()
+        attached = bool(fg_tid and fg_tid != cur_tid
+                        and ct.windll.user32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            win32gui.BringWindowToTop(hwnd)
+            win32gui.SetForegroundWindow(hwnd)
+        except WindowsError:
+            pass
+        finally:
+            if attached:
+                ct.windll.user32.AttachThreadInput(cur_tid, fg_tid, False)
     return foreground_window() == window
 
 
@@ -312,19 +326,31 @@ def recycle_file(target, cancel):
         current = None
     if current != target.identity or cancel.is_set():
         return {"error": "file_changed_or_cancelled"}
-    operation = pythoncom.CoCreateInstance(shell.CLSID_FileOperation, None, pythoncom.CLSCTX_INPROC_SERVER,
-                                          shell.IID_IFileOperation)
-    recycle_on_delete, warn_on_permanent_delete = 0x00080000, 0x4000
-    operation.SetOperationFlags(recycle_on_delete | warn_on_permanent_delete | shellcon.FOF_ALLOWUNDO
-                                | shellcon.FOF_SILENT | shellcon.FOF_NOERRORUI | shellcon.FOFX_EARLYFAILURE)
-    item = shell.SHCreateItemFromParsingName(str(path), None, shell.IID_IShellItem)
-    operation.DeleteItem(item, None)
-    if cancel.is_set() or _file_identity(path) != target.identity:
-        return {"error": "file_changed_or_cancelled"}
-    operation.PerformOperations()
-    if operation.GetAnyOperationsAborted() or path.exists():
-        return {"error": "recycle_unverified", "do_not_retry": True}
-    return {"verified": True, "recycled_file": path.name}
+    initialized = False
+    operation = item = None
+    try:
+        try:
+            pythoncom.CoInitialize()
+            initialized = True
+        except pythoncom.com_error:
+            pass
+        operation = pythoncom.CoCreateInstance(shell.CLSID_FileOperation, None, pythoncom.CLSCTX_INPROC_SERVER,
+                                              shell.IID_IFileOperation)
+        recycle_on_delete, warn_on_permanent_delete = 0x00080000, 0x4000
+        operation.SetOperationFlags(recycle_on_delete | warn_on_permanent_delete | shellcon.FOF_ALLOWUNDO
+                                    | shellcon.FOF_SILENT | shellcon.FOF_NOERRORUI | shellcon.FOFX_EARLYFAILURE)
+        item = shell.SHCreateItemFromParsingName(str(path), None, shell.IID_IShellItem)
+        operation.DeleteItem(item, None)
+        if cancel.is_set() or _file_identity(path) != target.identity:
+            return {"error": "file_changed_or_cancelled"}
+        operation.PerformOperations()
+        if operation.GetAnyOperationsAborted() or path.exists():
+            return {"error": "recycle_unverified", "do_not_retry": True}
+        return {"verified": True, "recycled_file": path.name}
+    finally:
+        item = operation = None
+        if initialized:
+            pythoncom.CoUninitialize()
 
 
 @dataclass(frozen=True)
@@ -625,7 +651,7 @@ def write_editor(kind, text, expected, focus_at_speech, authorized_window, last,
     start, end, text, block_start, block_left, block_right = change
     hwnd = editor.target[1]
     accessible = len(editor.target) == 3
-    multiline = not accessible and bool(win32gui.GetWindowLong(hwnd, -16) & win32con.ES_MULTILINE)
+    multiline = True if accessible else bool(win32gui.GetWindowLong(hwnd, -16) & win32con.ES_MULTILINE)
     if not _edit_content(text, multiline):
         return {"error": "unsupported_text_or_editor_format"}, None
     before = _slice_text(editor.text, start, end)
@@ -637,11 +663,11 @@ def write_editor(kind, text, expected, focus_at_speech, authorized_window, last,
     if accessible:
         if not _replace_accessible(editor, start, end, text, before, cancel):
             return {"error": "edit_input_unverified", "do_not_retry": True}, None
-        expected_text = left + text + right
+        expected_text = (left + text + right).replace("\r\n", "\n").replace("\r", "\n")
         after = None
         for _ in range(12):
             after = _focused_editor()
-            if after and after.text == expected_text:
+            if after and after.text.replace("\r\n", "\n").replace("\r", "\n") == expected_text:
                 break
             if cancel.wait(0.04):
                 break

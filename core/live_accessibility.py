@@ -170,7 +170,7 @@ def read_window(window, detail, cancel):
 
 
 _SELECTION_ROLES = {"list item", "radio button", "tab"}
-_CLICK_ROLES = {"button", "link", "menu item", "split button"} | _SELECTION_ROLES
+_CLICK_ROLES = {"button", "checkbox", "combo box", "link", "menu item", "split button", "tree item"} | _SELECTION_ROLES
 _RISKY_CLICK = re.compile(
     r"\b(?:apply|allow|accept|approve|authorize|buy|cancel subscription|checkout|confirm|continue|delete|done|"
     r"download|erase|install|log out|ok|pay|post|publish|purchase|remove|reply|reset|run|save|send|"
@@ -238,7 +238,26 @@ def _point_at_control(window, element, item, kind, cancel):
         method(client, 61, wt.DWORD)(client, 200)
         method(client, 63, wt.DWORD)(client, 200)
         with native._uia_object(client, 7, (wt.POINT, wt.POINT(x, y))) as hit:
-            if not hit or native._element_runtime_id(hit) != identity:
+            matched = bool(hit) and native._element_runtime_id(hit) == identity
+            if not matched and isinstance(hit, ct.c_void_p) and hit.value:
+                with native._uia_object(client, 14) as walker:
+                    if walker:
+                        current = ct.c_void_p(hit.value)
+                        method(current, 1)(current)
+                        try:
+                            for _ in range(4):
+                                parent = ct.c_void_p()
+                                if method(walker, 3, ct.c_void_p, ct.POINTER(ct.c_void_p))(
+                                        walker, current, ct.byref(parent)) < 0 or not parent:
+                                    break
+                                method(current, 2)(current)
+                                current = parent
+                                if native._element_runtime_id(current) == identity:
+                                    matched = True
+                                    break
+                        finally:
+                            method(current, 2)(current)
+            if not matched:
                 return False
     if cancel.is_set() or foreground_window() != window or not send_pointer_action(kind, x, y, expected_window=target):
         return False
@@ -281,7 +300,7 @@ def click_control(window, label, cancel, *, approved=None, focus=False, pointer=
             return {"error": error}, None
         if len(matches) > 1:
             return {"error": "control_name_ambiguous"}, None
-        if not complete or not matches:
+        if not matches:
             return {"error": "control_lookup_limited" if not complete else "control_not_found"}, None
         element, item = matches[0]
         evidence = window, item["label"], item["role"], tuple(item["bounds"])
