@@ -272,7 +272,7 @@ def send_pointer_action(kind, x, y, expected_window=None):
     import win32gui
     import win32process
 
-    if kind not in {"click", "move"} and kind not in _SCROLL_DELTA:
+    if kind not in {"click", "double_click", "right_click", "move"} and kind not in _SCROLL_DELTA:
         return False
     target = win32gui.WindowFromPoint((x, y))
     if not target or win32process.GetWindowThreadProcessId(target)[1] == os.getpid():
@@ -299,16 +299,23 @@ def send_pointer_action(kind, x, y, expected_window=None):
         return False
     nx = ((2 * (x - left) + 1) * 65536) // (2 * width)
     ny = ((2 * (y - top) + 1) * 65536) // (2 * height)
-    events = (_MouseInput(nx, ny, 0, 0xc001, 0, 0),
-              _MouseInput(0, 0, 0, 0x0002, 0, 0), _MouseInput(0, 0, 0, 0x0004, 0, 0))
+    move = _MouseInput(nx, ny, 0, 0xc001, 0, 0)
     if kind == "move":
-        events = events[:1]
+        events = (move,)
+    elif kind == "right_click":
+        events = (move, _MouseInput(0, 0, 0, 0x0008, 0, 0), _MouseInput(0, 0, 0, 0x0010, 0, 0))
+    elif kind == "double_click":
+        events = (move, _MouseInput(0, 0, 0, 0x0002, 0, 0), _MouseInput(0, 0, 0, 0x0004, 0, 0),
+                  _MouseInput(0, 0, 0, 0x0002, 0, 0), _MouseInput(0, 0, 0, 0x0004, 0, 0))
+    else:
+        events = (move, _MouseInput(0, 0, 0, 0x0002, 0, 0), _MouseInput(0, 0, 0, 0x0004, 0, 0))
     inputs = (_Input * len(events))()
     for index, event in enumerate(events):
         inputs[index].data.mouse = event
     if expected_window and pointer_window(x, y) != expected_window:
         return False
     sent = user.SendInput(len(inputs), inputs, ct.sizeof(_Input))
-    if sent == 2:  # Release a mouse-down if Windows accepted only the first two inputs.
-        user.SendInput(1, ct.byref(inputs[2]), ct.sizeof(_Input))
+    if kind != "move" and sent in {2, 4} and sent < len(inputs):
+        # Release a mouse-down if Windows accepted only up to the down event.
+        user.SendInput(1, ct.byref(inputs[sent]), ct.sizeof(_Input))
     return sent == len(inputs)

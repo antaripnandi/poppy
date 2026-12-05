@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from poppy.core.actions import browser_address
-from poppy.core.live_desktop import POINTER_CORNERS, app_names, mentioned, words
+from poppy.core.live_desktop import POINTER_CORNERS, _SAFE_SHORTCUTS, app_names, mentioned, words
 from poppy.core.weather_manager import city_search_results, city_search_url
 
 
@@ -41,6 +41,13 @@ TOOLS = {
                        "Use focus on an editable control, point to move the real pointer without clicking, "
                        "or pointer_click to click with the real mouse. Read controls again after navigating.",
                        (("label", 180), ("operation?", 13))),
+    "click_visual": Tool("Click one visible control, icon, or chat row in the foreground window using normalized "
+                         "0..1000 coordinates (x, y) from look_at_screen when UIA controls do not expose it. "
+                         "Optional button is left, double, or right.",
+                         (("x", 4), ("y", 4), ("description", 120), ("button?", 6))),
+    "press_shortcut": Tool("Press one safe navigation or editing keyboard shortcut in the focused app "
+                           "(e.g. ctrl+k, ctrl+l, ctrl+f, tab, shift+tab, escape, backspace, alt+left). "
+                           "Never use for Enter.", (("keys", 24),)),
     "confirm_click": Tool("Confirm the pending click after a separate spoken affirmative."),
     "press_enter": Tool("Press Enter in the last verified draft field. Use prepare for a direct request to press Enter "
                         "or send the draft. Poppy can execute a separate follow-up request on the existing draft "
@@ -70,6 +77,13 @@ TOOLS = {
                             "for recycling. Ask for the file name and folder if unknown. Does not delete yet.",
                             (("name", 255), ("folder", 12))),
     "confirm_recycle": Tool("Recycle the pending file after a separate spoken affirmative."),
+    "prepare_agent_task": Tool("Prepare an open-ended coding, script, file-processing, or automation task to run via "
+                               "the local AI CLI when no direct Poppy tool covers the request. Requires confirmation.",
+                               (("task", 600),)),
+    "confirm_agent_task": Tool("Execute the prepared local agent CLI task after a separate spoken affirmative."),
+    "save_recipe": Tool("Save the most recent multi-step desktop workflow under a short name for quick replay.",
+                        (("name", 60),)),
+    "run_recipe": Tool("Replay a previously saved multi-step desktop workflow by name.", (("name", 60),)),
     "insert_text": Tool("Write text into the verified ordinary editor. Use a real newline for new lines.", (("text", 4000),)),
     "revise_text": Tool("Edit or delete text in the focused editor. Use the exact text, @selection for highlighted text, "
                         "@here for 'delete it' in the current editor (selection or sentence at the caret), "
@@ -101,6 +115,7 @@ TOOLS = {
 
 _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
                 ("act_in_app", "operation"): ["click", "focus", "point", "pointer_click"],
+                ("click_visual", "button"): ["left", "double", "right"],
                 ("read_window", "detail"): ["controls", "text", "document"],
                 ("press_enter", "operation"): ["prepare", "confirm"],
                 ("tab_action", "operation"): ["new", "next", "previous", "close", "reopen"],
@@ -110,8 +125,8 @@ _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
                 ("move_pointer", "direction"): ["left", "right", "up", "down", "center", *POINTER_CORNERS],
                 ("pin_avatar", "corner"): ["top-left", "top-right", "bottom-left", "bottom-right", "follow"],
                 ("scroll_window", "direction"): ["up", "down", "same"]}
-APP_CONTROL = frozenset({"act_in_app", "confirm_click", "press_enter", "tab_action"})
-CONFIRM_TOOLS = frozenset({"confirm_click", "confirm_recycle"})
+APP_CONTROL = frozenset({"act_in_app", "click_visual", "press_shortcut", "confirm_click", "press_enter", "tab_action"})
+CONFIRM_TOOLS = frozenset({"confirm_click", "confirm_recycle", "confirm_agent_task"})
 PLAN_MAX_STEPS = 8
 
 
@@ -169,6 +184,15 @@ def arguments(name, supplied, tavily):
             or any(result[field] not in options for (tool, field), options in _ENUM_FIELDS.items()
                    if tool == name and field in result)):
         return None
+    if name == "click_visual":
+        for axis in ("x", "y"):
+            if not result[axis].isascii() or not result[axis].isdecimal() or not 0 <= int(result[axis]) <= 1000:
+                return None
+    if name == "press_shortcut":
+        key = result["keys"].casefold().strip()
+        if key not in _SAFE_SHORTCUTS:
+            return None
+        result["keys"] = key
     if name == "system_volume" and result["operation"] == "adjust":
         if not re.fullmatch(r"[+-](?:[1-9]|1[0-9]|20)", result.get("level", "")):
             return None
@@ -328,7 +352,8 @@ def confirmation(speech, tool):
     action = re.sub(r"^(?:(?:yes|yeah|yep|sure) |go ahead and )", "", phrase)
     return action in {"press_enter": {"send it", "press enter", "bhej do", "pathiye dao"},
                       "confirm_click": {"click it"},
-                      "confirm_recycle": {"recycle it", "move it to the recycle bin"}}.get(tool, ())
+                      "confirm_recycle": {"recycle it", "move it to the recycle bin"},
+                      "confirm_agent_task": {"run it", "run the task"}}.get(tool, ())
 
 
 def explicit_draft_submit(speech):
@@ -406,6 +431,21 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
                 rf"(?:the )?{re.escape(label)}(?: (?:button|link|icon|control))?",
                 phrase))
         return False
+    if name == "click_visual":
+        return said(("click", "tap", "press", "select", "open", "hit", "double click", "right click")) and bool(
+            words(args.get("description", "")))
+    if name == "press_shortcut":
+        return (said(("press", "hit", "use", "open", "search", "find", "escape", "tab", "back", "shortcut",
+                      "undo", "copy", "paste", "select all"))
+                or mentioned(args["keys"].replace("+", " "), speech))
+    if name == "prepare_agent_task":
+        return bool(words(args.get("task", "")))
+    if name == "confirm_agent_task":
+        return words(speech) in {"confirm agent task", "confirm run"}
+    if name == "save_recipe":
+        return said(("save", "remember", "keep", "store")) and said(("workflow", "recipe", "steps", "routine", "macro"))
+    if name == "run_recipe":
+        return said(("run", "do", "replay", "repeat", "execute", "start")) and bool(words(args.get("name", "")))
     if name == "confirm_click":
         return words(speech) == "confirm click"
     if name == "press_enter":

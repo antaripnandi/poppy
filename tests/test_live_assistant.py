@@ -1285,3 +1285,150 @@ def test_live_bubble_missing_screen_and_brightness_status_reset(audit_app, monke
     assert controller._display_status == "Listening"
     controller.hang_up()
     parent.close()
+
+
+def test_open_app_matches_uwp_window_and_fuzzy_uia_click(monkeypatch):
+    monkeypatch.setattr(desktop, "current_desktop_windows", lambda: [(501, "WhatsApp"), (502, "Notepad")])
+    monkeypatch.setattr(desktop.win32process, "GetWindowThreadProcessId",
+                        lambda hwnd: (1, 9001 if hwnd == 501 else 9002))
+    monkeypatch.setattr(desktop.psutil, "Process",
+                        lambda pid: SimpleNamespace(name=lambda: "ApplicationFrameHost.exe" if pid == 9001 else "notepad.exe"))
+    monkeypatch.setattr(desktop, "_activate", lambda window: window == (501, 9001))
+    result, window = desktop.open_registered_app("WhatsApp", Event())
+    assert result == {"verified": True, "focused": True, "app": "WhatsApp"} and window == (501, 9001)
+
+    target = (12, 345)
+    item = {"role": "button", "label": "Send message", "bounds": [5, 5, 60, 20], "enabled": True, "focused": False}
+    invocations = []
+
+    def walk(win, cancel, collect):
+        complete = collect(ctypes.c_void_p(7), item)
+        return complete, ""
+
+    monkeypatch.setattr(uia, "_find_named_control", lambda *args: (True, ""))
+    monkeypatch.setattr(uia, "_walk_window", walk)
+    monkeypatch.setattr(uia, "foreground_window", lambda: target)
+    monkeypatch.setattr(uia, "_control_details", lambda _: (item, False))
+    monkeypatch.setattr(uia.native, "_uia_method",
+                        lambda el, slot, *types: (lambda obj: invocations.append(obj.value) or 0) if slot == 3 else lambda _: 0)
+
+    @contextmanager
+    def invoke(element, *_):
+        yield element
+
+    monkeypatch.setattr(uia.native, "_uia_object", invoke)
+    res, proof = uia.click_control(target, "Send", Event())
+    assert res == {"confirmation_required": True, "label": "Send message"} and proof is not None
+    res, _ = uia.click_control(target, "Send", Event(), approved=proof)
+    assert res == {"requested": True, "label": "Send message"} and invocations == [7]
+
+
+def test_click_visual_and_chat_unicode_typing_fallback(monkeypatch):
+    from poppy.core import screen_assistant
+
+    assert tools.arguments("click_visual", {"x": "500", "y": "250", "description": "John chat"}, False)
+    assert tools.arguments("click_visual", {"x": "1200", "y": "250", "description": "John chat"}, False) is None
+    assert tools.local_permission("click_visual", {"x": "500", "y": "250", "description": "John chat"},
+                                  "Click John's chat", prior_urls=set(), prior_file=None)
+
+    window = (30, 40)
+    clicks = []
+    monkeypatch.setattr(desktop, "foreground_window", lambda: window)
+    monkeypatch.setattr(desktop.win32gui, "IsWindow", lambda hwnd: hwnd == 30)
+    monkeypatch.setattr(desktop.win32gui, "GetWindowRect", lambda hwnd: (100, 200, 1100, 1200))
+    monkeypatch.setattr(screen_assistant, "pointer_window", lambda px, py: (30, 99, 40))
+    monkeypatch.setattr(screen_assistant, "send_pointer_action",
+                        lambda kind, px, py, expected_window=None: clicks.append((kind, px, py)) or True)
+
+    safe_res, safe_proof = desktop.click_visual_point(window, 500, 250, "John chat", Event())
+    assert safe_res == {"requested": True, "label": "John chat"} and safe_proof is None
+    assert clicks == [("click", 600, 450)]
+
+    risky_res, risky_proof = desktop.click_visual_point(window, 900, 950, "Send button", Event())
+    assert risky_res == {"confirmation_required": True, "label": "Send button"} and len(clicks) == 1
+    confirmed_res, _ = desktop.click_visual_point(window, 900, 950, "Send button", Event(), approved=risky_proof)
+    assert confirmed_res == {"requested": True, "label": "Send button"} and clicks[-1] == ("click", 1000, 1150)
+
+    typed = []
+    monkeypatch.setattr(desktop, "_focused_editor", lambda: None)
+    monkeypatch.setattr(desktop, "_type_unicode_text", lambda win, text: typed.append((win, text)) or True)
+    res, _ = desktop.write_editor("insert_text", "hey there", None, None, window, None, Event())
+    assert res == {"verified": False, "typed": True, "operation": "insert_text", "characters": 9}
+    assert typed == [(window, "hey there")]
+
+
+def test_safe_shortcuts_double_right_clicks_and_agent_cli_confirmation(audit_app, monkeypatch):
+    from poppy.core import screen_assistant
+
+    assert tools.arguments("press_shortcut", {"keys": "Ctrl+K"}, False) == {"keys": "ctrl+k"}
+    assert tools.arguments("press_shortcut", {"keys": "escape"}, False) == {"keys": "escape"}
+    assert tools.arguments("press_shortcut", {"keys": "alt+f4"}, False) is None
+    assert tools.arguments("press_shortcut", {"keys": "enter"}, False) is None
+    assert tools.arguments("press_shortcut", {"keys": "win+r"}, False) is None
+
+    window = (50, 60)
+    clicks = []
+    monkeypatch.setattr(desktop, "foreground_window", lambda: window)
+    monkeypatch.setattr(desktop.win32gui, "IsWindow", lambda hwnd: hwnd == 50)
+    monkeypatch.setattr(desktop.win32gui, "GetWindowRect", lambda hwnd: (0, 0, 1000, 1000))
+    monkeypatch.setattr(screen_assistant, "pointer_window", lambda px, py: (50, 99, 60))
+    monkeypatch.setattr(screen_assistant, "send_pointer_action",
+                        lambda kind, px, py, expected_window=None: clicks.append(kind) or True)
+    assert desktop.click_visual_point(window, 100, 200, "Item", Event(), button="double")[0]["requested"]
+    assert desktop.click_visual_point(window, 100, 200, "Item", Event(), button="right")[0]["requested"]
+    assert clicks == ["double_click", "right_click"]
+
+    parent, controller = _controller()
+    responses = []
+    controller.send_response.connect(responses.append)
+    monkeypatch.setattr(desktop, "detect_agent_cli", lambda: ("Gemini CLI", "C:/bin/gemini.cmd"))
+    monkeypatch.setattr(desktop, "run_agent_task", lambda task, cancel: {"verified": True, "cli": "Gemini CLI", "output": f"Ran: {task}"})
+    controller._caption("You", "Convert the images in Downloads to webp")
+    controller._calls([{"id": "p1", "name": "prepare_agent_task", "args": {"task": "Convert PNGs in Downloads to WebP"}}])
+    assert responses[-1]["response"]["confirmation_required"] is True
+    assert controller._pending_agent is not None
+    controller._new_turn = True
+    controller._caption("You", "Yes run it")
+    controller._calls([{"id": "c1", "name": "confirm_agent_task", "args": {}}])
+    event_loop = QEventLoop()
+    QTimer.singleShot(80, event_loop, event_loop.quit)
+    event_loop.exec()
+    assert responses[-1]["response"] == {"verified": True, "cli": "Gemini CLI", "output": "Ran: Convert PNGs in Downloads to WebP"}
+    controller.hang_up()
+    parent.close()
+
+
+def test_self_healing_uia_fallback_and_recipe_memory(audit_app, monkeypatch):
+    parent, controller = _controller()
+    controller._app_control = True
+    controller._foreground = (77, 88)
+    clock = [100.0]
+    monkeypatch.setattr(live_assistant.time, "monotonic", lambda: clock[0])
+    image = QImage(320, 240, QImage.Format.Format_RGB32)
+    image.fill(0xFF203040)
+    monkeypatch.setattr(live_assistant, "visible_window_snapshot", lambda win, **kw: image)
+    sent_images = []
+    controller.send_image_response.connect(lambda jpeg, resp: sent_images.append((jpeg, resp)))
+    monkeypatch.setattr(controller._plan_review, "start", lambda *_: None)
+
+    controller._caption("You", "Click the Settings button")
+    clock[0] += 0.25
+    controller._calls([{"id": "plan-1", "name": "plan_actions", "args": {
+        "steps": [{"tool": "act_in_app", "args": {"label": "Settings"}}],
+    }}])
+    controller._advance()
+    plan = controller._plan
+    call = live_assistant.Call("c1", "act_in_app", {"label": "Settings"}, Event(), clock[0] + 5)
+    plan.current = call
+    controller._result(call, {"error": "control_not_found"})
+    assert len(sent_images) == 1
+    assert sent_images[0][1]["response"]["may_continue"] is True
+    assert "click_visual" in sent_images[0][1]["response"]["hint"]
+
+    # Recipe save and replay
+    controller._last_verified_steps = [{"tool": "where_now", "args": {}}]
+    saved = controller._save_recipe_entry("work check", controller._last_verified_steps)
+    assert saved == [{"tool": "where_now", "args": {}}]
+    assert controller._load_recipes()["work check"]["steps"] == [{"tool": "where_now", "args": {}}]
+    controller.hang_up()
+    parent.close()

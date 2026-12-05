@@ -92,8 +92,8 @@ def _walk_window(window, cancel, collect):
     if not window or window[1] == os.getpid() or window != foreground_window() or cancel.is_set():
         return False, "focus_changed"
     method, access = native._uia_method, native._uia_object
-    deadline = time.monotonic() + 1.3
-    remaining = 260
+    deadline = time.monotonic() + 2.0
+    remaining = 600
     depth_limited = False
 
     def visit(walker, element, depth):
@@ -284,8 +284,10 @@ def click_control(window, label, cancel, *, approved=None, focus=False, pointer=
     method = native._uia_method
     roles = {"edit", "document"} if focus else _CLICK_ROLES
 
-    def collect(element, item):
-        if item["role"] in roles and item["enabled"] and normalize(item["label"]) == key:
+    def collect(element, item, *, fuzzy=False):
+        label_norm = normalize(item["label"])
+        matched = (key in label_norm) if fuzzy else (label_norm == key)
+        if item["role"] in roles and item["enabled"] and matched:
             element = ct.c_void_p(element.value)
             method(element, 1)(element)
             matches.append((element, item))
@@ -296,6 +298,8 @@ def click_control(window, label, cancel, *, approved=None, focus=False, pointer=
         if not matches and (not error or error == "control_lookup_limited"):
             # Names that differ from speech only in punctuation still resolve through the bounded walker.
             complete, error = _walk_window(window, cancel, collect)
+        if not matches and not error and not focus:
+            complete, error = _walk_window(window, cancel, lambda el, it: collect(el, it, fuzzy=True))
         if error:
             return {"error": error}, None
         if len(matches) > 1:

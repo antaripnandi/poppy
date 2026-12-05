@@ -40,9 +40,14 @@ from poppy.ui.theme import set_widget_style
 _LOG = logging.getLogger(__name__)
 _PLAN_OBSERVATIONS = frozenset({"look_at_screen", "where_now", "list_windows", "read_window", "list_browser_tabs",
                                "find_file", "get_weather", "search_web", "extract_page", "current_track"})
-_PLAN_OFFLINE_CHECKS = _PLAN_OBSERVATIONS | {"open_app", "switch_window", "tab_action", "switch_browser_tab", "open_page"}
-_MAX_DESKTOP_ROUNDS = 5
-_MAX_PLAN_ACTIONS = 16
+_PLAN_OFFLINE_CHECKS = _PLAN_OBSERVATIONS | {
+    "open_app", "switch_window", "tab_action", "switch_browser_tab", "open_page",
+    "act_in_app", "click_visual", "press_shortcut", "insert_text", "scroll_window",
+    "system_volume", "system_brightness", "media_playback", "focus_timer", "sticky_note", "pin_avatar",
+    "save_recipe", "run_recipe",
+}
+_MAX_DESKTOP_ROUNDS = 10
+_MAX_PLAN_ACTIONS = 24
 _RECENT_CALLS = 256
 _GOOGLE_SEARCH_COOLDOWN = 300
 _UI_AUTOMATION_TOOLS = frozenset({"read_window", "act_in_app", "confirm_click", "press_enter", "tab_action",
@@ -55,6 +60,7 @@ _ACTION_TIMEOUTS = {
     "close_window": "Closing the window timed out",
     "tab_action": "Changing the tab timed out",
     "act_in_app": "Finding or using the control timed out",
+    "click_visual": "Clicking the target timed out",
     "insert_text": "Writing into the app timed out",
     "revise_text": "Editing the text timed out",
     "read_window": "Reading the window timed out",
@@ -97,6 +103,12 @@ _TOOL_FEEDBACK = {
     "continuation_window_changed": "The app changed while Poppy was working",
     "control_not_in_inspection": "That control wasn’t in the last window inspection",
     "pointer_target_unverified": "Windows couldn’t verify the mouse target",
+    "agent_cli_unavailable": "No local AI CLI (agy, gemini, or claude) was found on PATH",
+    "agent_task_timed_out": "The local AI CLI task timed out",
+    "agent_task_failed": "The local AI CLI task failed",
+    "no_pending_agent_task": "No agent task waiting for confirmation",
+    "recipe_not_found": "Saved workflow wasn’t found",
+    "no_recent_workflow": "No recent multi-step workflow to save",
 }
 
 
@@ -121,6 +133,7 @@ class SpokenPlan:
     review_retried: bool = False
     inspected_window: tuple | None = None
     locally_verified: bool = False
+    executed_steps: list = field(default_factory=list)
 
 
 class LiveBubble(CursorBubble):
@@ -355,6 +368,8 @@ class LiveAssistant(QObject):
         self._pending_recycle = None
         self._pending_click = None
         self._pending_enter = None
+        self._pending_agent = None
+        self._last_verified_steps = []
         self._enter_until = 0.0
         self._draft_utterance_at = None
         self._app_control = False
@@ -425,6 +440,8 @@ class LiveAssistant(QObject):
         self._pending_recycle = None
         self._pending_click = None
         self._pending_enter = None
+        self._pending_agent = None
+        self._last_verified_steps = []
         self._enter_until = 0.0
         self._draft_utterance_at = None
         self._app_control = bool(config.get("live_app_control", True))
@@ -715,7 +732,7 @@ class LiveAssistant(QObject):
             self._action_at = time.monotonic()
             phrase = desktop.words(self._speech)
             if phrase in {"no", "no thanks", "cancel"} or phrase.startswith(("no ", "don t ", "do not ")):
-                self._pending_recycle = self._pending_click = self._pending_enter = None
+                self._pending_recycle = self._pending_click = self._pending_enter = self._pending_agent = None
             if phrase in {"hang up", "stop listening", "end the session", "bye poppy"}:
                 self.hang_up()
                 return
@@ -723,6 +740,7 @@ class LiveAssistant(QObject):
                 self._pending_recycle = None
                 self._pending_click = None
                 self._pending_enter = None
+                self._pending_agent = None
                 self._cancel_all(reply=True)
                 self._speech = ""
                 self._status("Task canceled")
@@ -770,6 +788,8 @@ class LiveAssistant(QObject):
         self._pending_recycle = None
         self._pending_click = None
         self._pending_enter = None
+        self._pending_agent = None
+        self._last_verified_steps = []
         self._enter_until = 0.0
         self._last_scroll = None
         self._file = None
@@ -891,7 +911,11 @@ class LiveAssistant(QObject):
         is_enter = call.name == "press_enter" and call.args["operation"] == "confirm"
         if call.name == "press_enter" and self._explicit_enter(settle=False):
             return self._explicit_enter()
-        pending = {"confirm_click": self._pending_click, "confirm_recycle": self._pending_recycle}.get(call.name)
+        pending = {
+            "confirm_click": self._pending_click,
+            "confirm_recycle": self._pending_recycle,
+            "confirm_agent_task": self._pending_agent,
+        }.get(call.name)
         if is_enter:
             pending = self._pending_enter
         if pending is not None:
@@ -937,7 +961,8 @@ class LiveAssistant(QObject):
                 return
             for step in steps:
                 name, args = step["tool"], step["args"]
-                if not (name in {"act_in_app", "insert_text", "scroll_window"} or name == "read_window" and args["detail"] == "controls"
+                if not (name in {"act_in_app", "click_visual", "press_shortcut", "insert_text", "press_enter", "tab_action", "scroll_window"}
+                        or name == "read_window" and args["detail"] == "controls"
                         or name == "look_at_screen" and args["target"] == "window"):
                     self._plan_follow_up = False
                     self._result(call, {"error": "continuation_scope_changed", "do_not_retry": True})
@@ -945,7 +970,7 @@ class LiveAssistant(QObject):
         self._turn_steps += len(steps)
         self._plan_rounds += 1
         self._plan_follow_up = False
-        self._pending_recycle = self._pending_click = self._pending_enter = None
+        self._pending_recycle = self._pending_click = self._pending_enter = self._pending_agent = None
         plan = self._plan = SpokenPlan(call, self._speech, deque(steps))
         if (locally_proven_plan(self._speech, steps)
                 or len(steps) == 1 and steps[0]["tool"] == "press_enter" and self._explicit_enter()):
@@ -996,7 +1021,8 @@ class LiveAssistant(QObject):
         if self._continuation_window is not None and foreground_window() != self._continuation_window:
             self._finish_plan("continuation_window_changed")
             return
-        if self._continuation_window is not None and name == "insert_text" and plan.editor_target is None:
+        if (self._continuation_window is not None and name == "insert_text"
+                and plan.editor_target is None and self._window != self._continuation_window):
             self._finish_plan("focus_an_editable_field")
             return
         if name in {"open_app", "switch_window", "tab_action", "open_page", "open_file"}:
@@ -1004,7 +1030,8 @@ class LiveAssistant(QObject):
             self._inspected_controls = None
         if name == "act_in_app" and (self._continuation_window is not None or self._inspected_controls is not None):
             label = desktop.words(args["label"])
-            if label not in (self._inspected_controls or ()):
+            inspected = self._inspected_controls or ()
+            if label not in inspected and not any(label in item for item in inspected):
                 self._finish_plan("control_not_in_inspection")
                 return
             if args.get("operation") not in {"focus", "point"}:
@@ -1014,18 +1041,58 @@ class LiveAssistant(QObject):
                     return
                 self._turn_clicks.add(signature)
                 self._inspected_controls = set()
+        if name == "run_recipe":
+            saved = self._load_recipes().get(desktop.words(args["name"]))
+            validated = plan_steps({"steps": saved["steps"]}, self._tavily, self._app_control) if saved else None
+            if validated is None:
+                self._finish_plan("recipe_not_found")
+                return
+            self._continuation_window = None
+            plan.steps.extendleft(reversed(validated["steps"]))
+            QTimer.singleShot(0, self, lambda: self._advance_plan(plan))
+            return
         if name == "open_file":
             if self._file is None or time.monotonic() >= self._file_until:
                 self._finish_plan("file_unavailable")
                 return
             if args["file_id"] == "@last":
                 args["file_id"] = self._file[0]
+        plan.executed_steps.append({"tool": name, "args": args})
         call = Call(uuid4().hex, name, args, Event(), time.monotonic() + 12)
         plan.current = call
         self._dispatch(call)
         self._advance()
 
-    def _finish_plan(self, error="", *, reply=True):
+    @staticmethod
+    def _recipes_path():
+        return data_path("live-recipes.json")
+
+    def _load_recipes(self):
+        try:
+            raw = json.loads(self._recipes_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _save_recipe_entry(self, name, steps):
+        key = desktop.words(name)
+        if not key:
+            return None
+        validated = plan_steps({"steps": steps}, self._tavily, self._app_control)
+        if validated is None:
+            return None
+        recipes = self._load_recipes()
+        recipes[key] = {"name": name[:60], "steps": validated["steps"]}
+        if len(recipes) > 40:
+            for oldest in list(recipes)[:len(recipes) - 40]:
+                recipes.pop(oldest, None)
+        try:
+            write_json(self._recipes_path(), recipes)
+        except OSError:
+            return None
+        return validated["steps"]
+
+    def _finish_plan(self, error="", *, reply=True, fallback_window=None):
         plan, self._plan = self._plan, None
         if plan is None:
             return
@@ -1034,10 +1101,25 @@ class LiveAssistant(QObject):
             plan.current.cancelled.set()
         if reply:
             result = {"steps": plan.receipts, "steps_remaining": len(plan.steps)}
+            if not error and fallback_window is None and plan.executed_steps:
+                clean_steps = [
+                    step for step in plan.executed_steps
+                    if step["tool"] not in {
+                        "save_recipe", "run_recipe", "prepare_agent_task", "prepare_recycle",
+                        "confirm_click", "confirm_recycle", "confirm_agent_task",
+                    } and not (step["tool"] == "press_enter" and step["args"].get("operation") == "confirm")
+                ]
+                if clean_steps:
+                    self._last_verified_steps = clean_steps
             if error:
                 result.update(error=error, do_not_retry=True)
                 if plan.receipts and plan.receipts[-1].get("error") == error:
                     result["failed_tool"] = plan.receipts[-1]["tool"]
+            elif fallback_window is not None:
+                self._continuation_window = fallback_window
+                self._plan_follow_up = True
+                result["may_continue"] = True
+                result["hint"] = "Control not found via UIA; use click_visual on the attached window image or press_shortcut."
             elif not plan.steps and plan.receipts:
                 last = plan.receipts[-1]
                 target = None
@@ -1048,6 +1130,10 @@ class LiveAssistant(QObject):
                     target = plan.inspected_window or self._continuation_window
                 elif last["tool"] in {"open_app", "switch_window"} and last.get("verified") and not plan.locally_verified:
                     target = self._window
+                elif last["tool"] == "look_at_screen" and (self._window or self._continuation_window):
+                    target = self._window or self._continuation_window
+                elif last["tool"] in {"click_visual", "press_shortcut"} and last.get("requested"):
+                    target = self._window or self._continuation_window or self._foreground
                 if target and self._plan_rounds < _MAX_DESKTOP_ROUNDS and self._turn_steps < _MAX_PLAN_ACTIONS:
                     self._continuation_window = target
                     self._plan_follow_up = True
@@ -1122,9 +1208,42 @@ class LiveAssistant(QObject):
             return
         if name in {"insert_text", "revise_text", "undo_edit"}:
             self._enter_until = 0.0
+        if name == "save_recipe":
+            if not self._last_verified_steps:
+                self._result(call, {"error": "no_recent_workflow"})
+                return
+            saved = self._save_recipe_entry(args["name"], self._last_verified_steps)
+            self._result(call, {"verified": True, "saved_recipe": args["name"], "steps": len(saved)} if saved
+                         else {"error": "no_recent_workflow"})
+            return
+        if name == "run_recipe":
+            self._result(call, {"error": "recipe_not_found"})
+            return
+        if name == "prepare_agent_task":
+            self._pending_agent = self._pending_recycle = self._pending_click = self._pending_enter = None
+            cli = desktop.detect_agent_cli()
+            if cli is None:
+                self._result(call, {"error": "agent_cli_unavailable"})
+                return
+            self._confirmation_at = time.monotonic()
+            self._pending_agent = ((args["task"], cli[0]), time.monotonic() + 35)
+            self._status(f"Confirm {cli[0]} task")
+            self._result(call, {
+                "confirmation_required": True, "cli": cli[0], "task": args["task"],
+                "warning": "This runs an external AI CLI on your machine. Say confirm to proceed.",
+            })
+            return
+        agent_task = None
+        if name == "confirm_agent_task":
+            pending, self._pending_agent = self._pending_agent, None
+            if pending is None or time.monotonic() >= pending[1]:
+                self._result(call, {"error": "no_pending_agent_task"})
+                return
+            agent_task = pending[0][0]
         if name in {"insert_text", "revise_text", "undo_edit", "open_app", "switch_window", "tab_action",
-                    "act_in_app", "confirm_click", "prepare_recycle"}:
+                    "act_in_app", "click_visual", "press_shortcut", "confirm_click", "prepare_recycle"}:
             self._pending_enter = None
+            self._pending_agent = None
         if name == "press_enter":
             pending, self._pending_enter = self._pending_enter, None
             self._pending_click = None
@@ -1141,7 +1260,7 @@ class LiveAssistant(QObject):
                 self._result(call, {"error": "no_recent_draft"})
                 return
         click_target = None
-        if name in {"act_in_app", "confirm_click"}:
+        if name in {"act_in_app", "click_visual", "confirm_click"}:
             pending, self._pending_click = self._pending_click, None
             if name == "confirm_click":
                 if pending is None or time.monotonic() >= pending[1] or self._foreground != pending[0][0]:
@@ -1191,9 +1310,15 @@ class LiveAssistant(QObject):
             self._result(call, {"scroll_dispatched": dispatched, "verified": False})
             return
         self._status("Searching" if name in {"search_web", "extract_page", "get_weather", "find_file"} else "Working")
-        call.deadline = time.monotonic() + (12 if TOOLS[name].background else 6)
+        call.deadline = time.monotonic() + (
+            95 if name == "confirm_agent_task" else 12 if TOOLS[name].background else 9 if name == "open_app" else 6
+        )
         self._jobs[call.id] = call
         foreground, focus, window, edit, file = self._foreground, self._focus, self._window, self._edit, self._file
+        if (name == "insert_text" and window is None and not self._named_destination
+                and not needs_opened_editor(self._speech)
+                and self._plan is not None and self._plan.receipts):
+            window = foreground
         if name in {"open_app", "switch_window"}:
             self._named_destination = True
         if (name in {"insert_text", "revise_text", "undo_edit"} and window is None
@@ -1221,7 +1346,8 @@ class LiveAssistant(QObject):
                         raise
                 result, local = self._run_tool(
                     call, foreground, focus, window, edit, file, research, urls, recycle_target,
-                    click_target=click_target, **({"required_editor": required_editor} if required_editor else {}))
+                    click_target=click_target, agent_task=agent_task,
+                    **({"required_editor": required_editor} if required_editor else {}))
             except Exception as error:
                 result, local = {"error": request_failure(error)}, None
                 _LOG.warning("Live tool %s failed (%s)", name, type(error).__name__)
@@ -1262,7 +1388,7 @@ class LiveAssistant(QObject):
         self._complete(call, result, None)
 
     def _run_tool(self, call, foreground, focus, window, last_edit, file, research, urls, recycle_target, *,
-                  click_target=None, required_editor=None):
+                  click_target=None, required_editor=None, agent_task=None):
         name, args, cancel = call.name, call.args, call.cancelled
         if cancel.is_set():
             return {"error": "cancelled"}, None
@@ -1320,10 +1446,22 @@ class LiveAssistant(QObject):
                 return desktop.live_accessibility.click_control(
                     window or foreground, args["label"], cancel, pointer="move" if operation == "point" else "click")
             return desktop.live_accessibility.click_control(window or foreground, args["label"], cancel)
+        if name == "click_visual":
+            return desktop.click_visual_point(
+                window or foreground, int(args["x"]), int(args["y"]), args["description"], cancel,
+                button=args.get("button", "left"))
+        if name == "press_shortcut":
+            return desktop.send_safe_shortcut(window or foreground, args["keys"], cancel), None
         if name == "confirm_click":
+            if len(click_target) >= 5 and click_target[2] == "visual":
+                return desktop.click_visual_point(
+                    click_target[0], click_target[3], click_target[4], click_target[1], cancel,
+                    button=click_target[5] if len(click_target) == 6 else "left", approved=click_target)
             return desktop.live_accessibility.click_control(
                 click_target[0], click_target[1], cancel, approved=click_target,
                 **({"pointer": "click"} if len(click_target) == 5 else {}))
+        if name == "confirm_agent_task":
+            return desktop.run_agent_task(agent_task, cancel), None
         if name == "press_enter":
             return desktop.enter_after_edit(last_edit, cancel, confirmed=args["operation"] == "confirm")
         if name == "tab_action":
@@ -1408,7 +1546,7 @@ class LiveAssistant(QObject):
                 if self._plan is not None and self._plan.current is call:
                     self._plan.editor_target = local
                     self._focus = local[:2]
-            elif call.name == "act_in_app":
+            elif call.name in {"act_in_app", "click_visual"}:
                 self._pending_recycle = self._pending_enter = None
                 self._confirmation_at = time.monotonic()
                 self._pending_click = local, time.monotonic() + 20
@@ -1446,6 +1584,17 @@ class LiveAssistant(QObject):
                     self._inspected_controls = {desktop.words(item["label"]) for item in result["controls"]
                                                 if item.get("label") and item.get("enabled", True)}
                 if result.get("error"):
+                    if (call.name == "act_in_app"
+                            and result["error"] in {"control_not_found", "control_lookup_limited"}
+                            and not plan.image and self._plan_rounds < _MAX_DESKTOP_ROUNDS):
+                        target_win = self._window or self._continuation_window or self._foreground
+                        snapshot = visible_window_snapshot(target_win) if target_win else None
+                        if snapshot is not None and not snapshot.isNull():
+                            jpeg = live_jpeg(snapshot)
+                            if jpeg:
+                                plan.image = jpeg
+                                self._finish_plan(fallback_window=target_win)
+                                return
                     self._finish_plan(result["error"])
                 elif result.get("confirmation_required"):
                     self._finish_plan()
@@ -1494,6 +1643,8 @@ class LiveAssistant(QObject):
         self._pending_recycle = None
         self._pending_click = None
         self._pending_enter = None
+        self._pending_agent = None
+        self._last_verified_steps = []
         self._enter_until = 0.0
         self._device_refresh.stop()
         self._feedback_timer.stop()
@@ -1533,6 +1684,8 @@ class LiveAssistant(QObject):
         self._pending_recycle = None
         self._pending_click = None
         self._pending_enter = None
+        self._pending_agent = None
+        self._last_verified_steps = []
         self._enter_until = 0.0
         self._edit = self._file = self._window = self._research = None
 

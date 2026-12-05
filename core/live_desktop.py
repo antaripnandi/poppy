@@ -5,7 +5,9 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
+import subprocess
 import time
 
 import psutil
@@ -29,11 +31,25 @@ def mentioned(name, speech):
     return bool(name and f" {name} " in f" {words(speech)} ")
 
 
-_APP_ALIASES = {"editor": "notepad", "note pad": "notepad", "di": "dia", "d i": "dia", "terminal": "windows terminal",
-                "google chrome": "chrome", "microsoft edge": "edge", "mozilla firefox": "firefox", "brave browser": "brave"}
-_APP_EXES = {"windows terminal": {"windowsterminal", "wt"}, "notepad": {"notepad"},
-             "file explorer": {"explorer"}, "task manager": {"taskmgr"}, "calculator": {"calculatorapp"},
-             "dia": {"dia"}, "spotify": {"spotify"}, "edge": {"msedge"}}
+_APP_ALIASES = {
+    "editor": "notepad", "note pad": "notepad", "di": "dia", "d i": "dia", "terminal": "windows terminal",
+    "google chrome": "chrome", "microsoft edge": "edge", "mozilla firefox": "firefox", "brave browser": "brave",
+    "vs code": "visual studio code", "vscode": "visual studio code", "code": "visual studio code",
+    "word": "microsoft word", "excel": "microsoft excel", "powerpoint": "microsoft powerpoint",
+    "wa": "whatsapp", "tg": "telegram", "ms teams": "teams",
+}
+_APP_EXES = {
+    "windows terminal": {"windowsterminal", "wt"}, "notepad": {"notepad"},
+    "file explorer": {"explorer"}, "task manager": {"taskmgr"}, "calculator": {"calculatorapp"},
+    "dia": {"dia"}, "spotify": {"spotify"}, "edge": {"msedge"},
+    "whatsapp": {"whatsapp", "whatsapp.root"}, "discord": {"discord", "discordcanary", "discordptb"},
+    "visual studio code": {"code"}, "chrome": {"chrome"}, "firefox": {"firefox"}, "brave": {"brave"},
+    "telegram": {"telegram"}, "slack": {"slack"}, "microsoft word": {"winword"},
+    "microsoft excel": {"excel"}, "microsoft powerpoint": {"powerpnt"},
+    "outlook": {"olk", "outlook"}, "teams": {"ms-teams", "teams"},
+    "settings": {"systemsettings"}, "obsidian": {"obsidian"}, "notion": {"notion"},
+    "vlc": {"vlc"}, "steam": {"steam"},
+}
 
 
 def app_names(name):
@@ -60,7 +76,7 @@ def _app_windows(label):
             process_name = Path(psutil.Process(pid).name()).stem.casefold()
         except (WindowsError, psutil.Error):
             continue
-        if process_name in names:
+        if process_name in names or (process_name == "applicationframehost" and mentioned(label, title)):
             candidates.append(((hwnd, pid), title))
     return candidates
 
@@ -143,8 +159,12 @@ def open_registered_app(name, cancel):
     if entry is None:
         entry = shell_app(names)
     if entry is None:
-        entry = next((item for item in AppLauncherIndexer.get_installed_apps()
-                      if words(item["name"]) in names and item["cmd"] != "lock"), None)
+        apps = AppLauncherIndexer.get_installed_apps()
+        entry = next((item for item in apps if words(item["name"]) in names and item["cmd"] != "lock"), None)
+        if entry is None:
+            fuzzy = [item for item in apps if item["cmd"] != "lock" and mentioned(label, item["name"])]
+            if len(fuzzy) == 1:
+                entry = fuzzy[0]
     if entry is None:
         return {"error": "app_not_found", "app": name}, None
     if cancel.is_set():
@@ -153,7 +173,7 @@ def open_registered_app(name, cancel):
     launch_app(entry["cmd"])
     opened = None
     seen_windows = set()
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 7
     while not cancel.is_set() and time.monotonic() < deadline:
         opened = _app_window(_app_windows(label))
         if opened:
@@ -265,6 +285,165 @@ def move_pointer(direction, cancel):
         if cancel.wait(0.02):
             break
     return {"error": "pointer_move_unverified", "do_not_retry": True}
+
+
+def click_visual_point(window, x_norm, y_norm, description, cancel, *, button="left", approved=None):
+    """Click a visible target in the foreground window using normalized 0..1000 coordinates."""
+    from poppy.core.screen_assistant import pointer_window, send_pointer_action
+
+    action = {"left": "click", "double": "double_click", "right": "right_click"}.get(button)
+    if action is None:
+        return {"error": "unsupported_pointer_button"}, None
+    if (not window or window[1] == os.getpid() or foreground_window() != window
+            or cancel.is_set() or not win32gui.IsWindow(window[0])):
+        return {"error": "focus_changed"}, None
+    proof = ((window, description, "visual", x_norm, y_norm) if button == "left"
+             else (window, description, "visual", x_norm, y_norm, button))
+    if approved is not None and proof != approved:
+        return {"error": "control_changed"}, None
+    if approved is None and live_accessibility._RISKY_CLICK.search(words(description)):
+        return {"confirmation_required": True, "label": description}, proof
+    try:
+        left, top, right, bottom = win32gui.GetWindowRect(window[0])
+    except WindowsError:
+        return {"error": "window_changed"}, None
+    if right <= left or bottom <= top:
+        return {"error": "window_changed"}, None
+    px = left + max(0, min(right - left - 1, (right - left) * x_norm // 1000))
+    py = top + max(0, min(bottom - top - 1, (bottom - top) * y_norm // 1000))
+    target = pointer_window(px, py)
+    if not target or (target[0], target[2]) != window or cancel.is_set() or foreground_window() != window:
+        return {"error": "pointer_target_unverified"}, None
+    if not send_pointer_action(action, px, py, expected_window=target):
+        return {"error": "pointer_target_unverified"}, None
+    return {"requested": True, "label": description}, None
+
+
+_SAFE_SHORTCUTS = {
+    "ctrl+k": ((win32con.VK_CONTROL,), ord("K")),
+    "ctrl+l": ((win32con.VK_CONTROL,), ord("L")),
+    "ctrl+f": ((win32con.VK_CONTROL,), ord("F")),
+    "ctrl+a": ((win32con.VK_CONTROL,), ord("A")),
+    "ctrl+c": ((win32con.VK_CONTROL,), ord("C")),
+    "ctrl+v": ((win32con.VK_CONTROL,), ord("V")),
+    "ctrl+z": ((win32con.VK_CONTROL,), ord("Z")),
+    "ctrl+y": ((win32con.VK_CONTROL,), ord("Y")),
+    "ctrl+t": ((win32con.VK_CONTROL,), ord("T")),
+    "ctrl+w": ((win32con.VK_CONTROL,), ord("W")),
+    "tab": ((), win32con.VK_TAB),
+    "shift+tab": ((win32con.VK_SHIFT,), win32con.VK_TAB),
+    "escape": ((), win32con.VK_ESCAPE),
+    "esc": ((), win32con.VK_ESCAPE),
+    "backspace": ((), win32con.VK_BACK),
+    "space": ((), win32con.VK_SPACE),
+    "up": ((), win32con.VK_UP),
+    "down": ((), win32con.VK_DOWN),
+    "left": ((), win32con.VK_LEFT),
+    "right": ((), win32con.VK_RIGHT),
+    "home": ((), win32con.VK_HOME),
+    "end": ((), win32con.VK_END),
+    "pageup": ((), win32con.VK_PRIOR),
+    "pagedown": ((), win32con.VK_NEXT),
+    "f5": ((), win32con.VK_F5),
+    "alt+left": ((win32con.VK_MENU,), win32con.VK_LEFT),
+    "alt+right": ((win32con.VK_MENU,), win32con.VK_RIGHT),
+}
+
+
+def send_safe_shortcut(window, keys, cancel):
+    """Send an allowlisted navigation/editing shortcut to the verified foreground window."""
+    spec = _SAFE_SHORTCUTS.get((keys or "").casefold().strip())
+    if spec is None:
+        return {"error": "unsupported_shortcut"}
+    if (not window or window[1] == os.getpid() or foreground_window() != window
+            or cancel.is_set() or native.modifiers_down()):
+        return {"error": "focus_changed" if foreground_window() != window else "input_blocked"}
+    modifiers, vk = spec
+    sequence = [*((mod, 0) for mod in modifiers), (vk, 0), (vk, 2), *((mod, 2) for mod in reversed(modifiers))]
+    inputs = (native._Input * len(sequence))(*(
+        native._Input(1, native._InputData(key=native._KeyInput(code, 0, flag, 0, 0)))
+        for code, flag in sequence
+    ))
+    sent = native._user32().SendInput(len(inputs), inputs, ct.sizeof(native._Input))
+    if 0 < sent < len(inputs):
+        releases = [inp for idx, inp in enumerate(inputs) if idx >= sent and sequence[idx][1] == 2]
+        if releases:
+            arr = (native._Input * len(releases))(*releases)
+            native._user32().SendInput(len(arr), arr, ct.sizeof(native._Input))
+    return {"requested": True, "shortcut": keys} if sent == len(inputs) else {"error": "input_blocked"}
+
+
+_AGENT_CLIS = (
+    ("Antigravity CLI", ("agy", "agy.exe", "agy.cmd")),
+    ("Gemini CLI", ("gemini.cmd", "gemini.exe", "gemini")),
+    ("Claude Code", ("claude.cmd", "claude.exe", "claude")),
+)
+
+
+def detect_agent_cli():
+    for label, candidates in _AGENT_CLIS:
+        for name in candidates:
+            path = shutil.which(name)
+            if path:
+                return label, path
+    return None
+
+
+def run_agent_task(task, cancel, *, cwd=None):
+    """Run one user-confirmed open-ended task via an installed local agent CLI."""
+    cli = detect_agent_cli()
+    if cli is None:
+        return {"error": "agent_cli_unavailable"}
+    label, exe = cli
+    if cancel.is_set():
+        return {"error": "cancelled"}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [exe, "-p", task], cwd=cwd or str(Path.home()),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", creationflags=flags,
+        )
+        deadline = time.monotonic() + 90
+        while proc.poll() is None:
+            if cancel.is_set():
+                proc.terminate()
+                return {"error": "cancelled"}
+            if time.monotonic() >= deadline:
+                proc.terminate()
+                return {"error": "agent_task_timed_out"}
+            cancel.wait(0.25)
+        stdout, stderr = proc.communicate(timeout=2)
+        text = (stdout or stderr or "").strip()
+        if proc.returncode != 0:
+            return {"error": "agent_task_failed", "cli": label, "output": text[:1500]}
+        return {"verified": True, "cli": label, "output": text[:3500] or "Done."}
+    except OSError:
+        return {"error": "agent_cli_unavailable"}
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+
+def _type_unicode_text(window, text):
+    """Type into a focused non-UIA chat/contenteditable surface without pressing Enter."""
+    clean = re.sub(r"[\r\n]+", " ", text)
+    if not clean or len(clean) > 4000 or not all(ch.isprintable() for ch in clean):
+        return False
+    if window[1] == os.getpid() or foreground_window() != window or native.modifiers_down():
+        return False
+    encoded = clean.encode("utf-16-le", errors="surrogatepass")
+    units = [int.from_bytes(encoded[i:i + 2], "little") for i in range(0, len(encoded), 2)]
+    inputs = (native._Input * (2 * len(units)))(*(
+        native._Input(1, native._InputData(key=native._KeyInput(0, unit, flag, 0, 0)))
+        for unit in units for flag in (4, 6)
+    ))
+    user = native._user32()
+    if foreground_window() != window:
+        return False
+    sent = user.SendInput(len(inputs), inputs, ct.sizeof(native._Input))
+    return sent == len(inputs) and foreground_window() == window
 
 
 _PERSONAL_FOLDERS = {
@@ -641,6 +820,11 @@ def write_editor(kind, text, expected, focus_at_speech, authorized_window, last,
         if editor is None or not live_accessibility.is_discord_composer(editor.target):
             return {"error": "focus_discord_message_box"}, None
     if editor is None:
+        if (kind == "insert_text" and not discord and required_editor is None
+                and authorized_window is not None and authorized_window[1] != os.getpid()
+                and foreground_window() == authorized_window and _edit_content(text, True)
+                and _type_unicode_text(authorized_window, text)):
+            return {"verified": False, "typed": True, "operation": kind, "characters": len(text)}, None
         return {"error": "focus_discord_message_box" if discord else "focus_an_editable_field"}, None
     if (authorized_window != editor.window and focus_at_speech != editor.target[:2]
             and not (last and _same_document(editor, last.document) and kind != "insert_text")):
