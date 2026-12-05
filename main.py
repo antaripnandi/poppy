@@ -170,6 +170,7 @@ def main():
     if app.platformName() == "windows":
         notch.start_system_level_controls()
     def activate_notch():
+        notch._hidden_for_fullscreen = False
         notch.show()
         notch.raise_()
         notch.activateWindow()

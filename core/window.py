@@ -167,6 +167,18 @@ _DARK_MENU_STYLE = """
 """
 
 
+_DESKTOP_SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
 class DynamicNotchWindow(QWidget):
     PEEK_SIZE = (316, 108)
     # Relative to the drawer duration. The second value is the initial speed
@@ -1060,12 +1072,36 @@ class DynamicNotchWindow(QWidget):
                 return False
             if state.value not in (2, 3, 4):
                 return False
-            fg = ctypes.windll.user32.GetForegroundWindow()
+            user32 = ctypes.windll.user32
+            fg = user32.GetForegroundWindow()
             if not fg:
                 return False
             pid = wintypes.DWORD()
-            ctypes.windll.user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
-            return pid.value != os.getpid()
+            user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+            if pid.value == os.getpid():
+                return False
+            if state.value in (3, 4):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(fg, cls_buf, len(cls_buf))
+            if cls_buf.value in _DESKTOP_SHELL_CLASSES:
+                return False
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(fg, ctypes.byref(rect)):
+                return False
+            monitor = user32.MonitorFromWindow(fg, 2)
+            if not monitor:
+                return False
+            info = _MONITORINFO(cbSize=ctypes.sizeof(_MONITORINFO))
+            if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                return False
+            mon = info.rcMonitor
+            return (
+                rect.left <= mon.left
+                and rect.top <= mon.top
+                and rect.right >= mon.right
+                and rect.bottom >= mon.bottom
+            )
         except Exception:
             return False
 
