@@ -148,7 +148,7 @@ def available_tools(tavily, app_control):
             and (app_control or name not in APP_CONTROL)}
 
 
-def declarations(tavily, *, app_control=False, planned_only=False):
+def declarations(tavily, *, app_control=False, planned_only=False, agent_primary=False):
     available = available_tools(tavily, app_control)
     names = [name for name in available if name not in CONFIRM_TOOLS | {"end_session"}]
     fields = {field.rstrip("?") for name in names for field, _ in available[name].fields}
@@ -156,6 +156,11 @@ def declarations(tavily, *, app_control=False, planned_only=False):
         "press_enter", "end_session", "get_weather", "search_web", "extract_page",
         "run_desktop_task", "switch_agent_model",
     }
+    if agent_primary:
+        direct |= {
+            "open_app", "switch_window", "close_window", "media_playback",
+            "system_volume", "system_brightness",
+        }
     catalog = " ".join(f"{name}({', '.join(field for field, _ in available[name].fields)}). "
                        f"{available[name].description}" for name in names) if planned_only else ""
     return [{

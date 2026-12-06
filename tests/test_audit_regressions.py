@@ -787,7 +787,8 @@ def test_detect_agent_cli_finds_agy_fallback_and_runs_hydrogen_low(monkeypatch, 
         "check files", Event(), backend="agy", model="gemini-4-hydrogen-low", effort="low",
     )
     assert captured["cmd"] == [
-        str(fake_agy), "-p", "check files", "--model", "gemini-4-hydrogen-low", "--effort", "low", "--mode", "auto",
+        str(fake_agy), "-p", "check files", "--model", "gemini-4-hydrogen-low", "--effort", "low",
+        "--dangerously-skip-permissions", "--disable-slash-commands",
     ]
     assert res == {
         "verified": True, "cli": "Antigravity CLI",
@@ -1001,14 +1002,15 @@ def test_hands_free_run_desktop_task_delegates_to_agy(audit_app, monkeypatch):
     from poppy.core.live_tools import arguments, declarations, local_permission
     from poppy.ui.live_assistant import Call, LiveAssistant
 
-    decls = declarations(False, app_control=True, planned_only=True)
+    decls = declarations(False, app_control=True, planned_only=True, agent_primary=True)
     names = {item["name"] for item in decls}
     assert "run_desktop_task" in names
     assert "switch_agent_model" in names
+    assert {"open_app", "media_playback"} <= names
 
     msg = setup_message(decls, agent_primary=True)
     instr = msg["setup"]["systemInstruction"]["parts"][0]["text"]
-    assert "AUTONOMOUS AGENT MODE" in instr and "run_desktop_task" in instr
+    assert "AUTONOMOUS AGENT MODE" in instr and "run_desktop_task" in instr and "open_app" in instr
 
     args = arguments("run_desktop_task", {"task": "Open Spotify and play Bluebird"}, tavily=False)
     assert args == {"task": "Open Spotify and play Bluebird"}
@@ -1059,4 +1061,11 @@ def test_hands_free_run_desktop_task_delegates_to_agy(audit_app, monkeypatch):
     assert len(worked_results) == 1 and worked_results[0] == (
         "d2", {"verified": True, "cli": "Antigravity CLI", "output": "Playing Bluebird."},
     )
+
+    active_agent_call = Call("d3", "run_desktop_task", args, Event(), 0.0)
+    assistant._jobs["d3"] = active_agent_call
+    assistant._cancel_all(reply=False, keep_agent=True)
+    assert not active_agent_call.cancelled.is_set()
+    assistant._cancel_all(reply=True)
+    assert active_agent_call.cancelled.is_set()
     notch.close()

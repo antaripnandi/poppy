@@ -537,7 +537,8 @@ class LiveAssistant(QObject):
             self._devices.audioOutputsChanged.connect(self._queue_device_refresh)
         self._thread = thread = QThread(self)
         worker = self._worker = LiveConversation(
-            key, declarations(tavily, app_control=self._app_control, planned_only=True),
+            key, declarations(tavily, app_control=self._app_control, planned_only=True,
+                              agent_primary=self._agent_primary),
             headphones=headphones, google_search=not (tavily or self._google_search_limited),
             roman=config.get("output_script") == "roman",
             idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3,
@@ -765,7 +766,7 @@ class LiveAssistant(QObject):
                 self._feedback_timer.stop()
                 self._clear_feedback()
                 self._capture_focus()
-                self._cancel_all(reply=False)
+                self._cancel_all(reply=False, keep_agent=True)
                 self._speech = self._reply = ""
                 self._new_turn = True
             else:
@@ -839,7 +840,7 @@ class LiveAssistant(QObject):
 
     @Slot()
     def _interrupted(self):
-        self._cancel_all(reply=False)
+        self._cancel_all(reply=False, keep_agent=True)
         if not self._voice_open:
             self._new_turn = True
             self._speech = ""
@@ -1794,10 +1795,12 @@ class LiveAssistant(QObject):
             if call is not None:
                 call.cancelled.set()
 
-    def _cancel_all(self, *, reply):
+    def _cancel_all(self, *, reply, keep_agent=False):
         plan_step = self._plan.current if self._plan is not None else None
         self._finish_plan("cancelled", reply=reply)
         for call in (*self._waiting.values(), *self._jobs.values()):
+            if keep_agent and call.id in self._jobs and call.name in {"run_desktop_task", "confirm_agent_task"}:
+                continue
             if call is not plan_step and not call.cancelled.is_set():
                 call.cancelled.set()
                 if reply:

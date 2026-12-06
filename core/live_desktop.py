@@ -464,7 +464,10 @@ def run_agent_task(task, cancel, *, cwd=None, backend=_DEFAULT_AGENT_BACKEND, mo
 
     def _build_cmd(use_continue: bool):
         if label == "Antigravity CLI":
-            cmd = [exe, "-p", prompt, "--model", active_model, "--effort", active_effort, "--mode", "auto"]
+            cmd = [
+                exe, "-p", prompt, "--model", active_model, "--effort", active_effort,
+                "--dangerously-skip-permissions", "--disable-slash-commands",
+            ]
             if use_continue:
                 cmd.append("--continue")
             return cmd
