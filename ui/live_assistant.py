@@ -1623,6 +1623,7 @@ class LiveAssistant(QObject):
                 res = computer_use.run_computer_task(
                     args["task"], api_key, cancel,
                     capture_fn=lambda: self._capture_screen_blocking(cancel),
+                    media_manager=getattr(getattr(self, "_notch", None), "media_manager", None),
                 )
                 return res, None
             res = desktop.run_agent_task(

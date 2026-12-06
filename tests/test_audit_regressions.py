@@ -1233,3 +1233,61 @@ def test_computer_use_visual_loop_executes_and_verifies(audit_app, monkeypatch):
     out, local = LiveAssistant._run_tool(dummy, call, None, None, None, None, None, None, (), None)
     assert local is None and out == {"verified": True, "output": "OK"}
     assert seen == [("Do visual step", "live-key")]
+
+
+def test_computer_use_media_close_and_repeat_warning(audit_app, monkeypatch):
+    from threading import Event
+    from poppy.core import computer_use, live_desktop
+
+    fg = (123, 456)
+    monkeypatch.setattr(computer_use, "foreground_window", lambda: fg)
+    monkeypatch.setattr(live_desktop, "window_context", lambda _w: {"app": "Spotify", "title": "Spotify"})
+    monkeypatch.setattr(live_desktop, "list_windows", lambda _c: {"windows": [{"title": "Spotify"}]})
+
+    closed = []
+    monkeypatch.setattr(
+        live_desktop, "close_window",
+        lambda name, _c, foreground=None: closed.append((name, foreground)) or {"verified": True},
+    )
+    monkeypatch.setattr(
+        computer_use, "send_pointer_action",
+        lambda *_a, **_kw: True,
+    )
+
+    media_calls = []
+
+    class FakeMedia:
+        def current_track(self):
+            return {"title": "Bluebird", "status": "Playing", "source": "Spotify"}
+
+        def control_playback(self, op, source, _c):
+            media_calls.append((op, source))
+            return {"verified": True, "operation": op}
+
+    states = []
+    decisions = iter([
+        {"thought": "click1", "action": "click", "x": 100, "y": 100},
+        {"thought": "click2", "action": "click", "x": 100, "y": 100},
+        {"thought": "pause", "action": "media", "operation": "pause", "source": "Spotify"},
+        {"thought": "close", "action": "close_window", "name": "Spotify"},
+        {"thought": "done", "action": "done", "summary": "Paused and closed Spotify."},
+    ])
+    cancel = Event()
+    monkeypatch.setattr(cancel, "wait", lambda _s: False)
+
+    def fake_model(_k, state, _j):
+        states.append(state)
+        return next(decisions)
+
+    res = computer_use.run_computer_task(
+        "Pause and close Spotify", "api-key", cancel,
+        capture_fn=lambda: (b"fakejpeg", (0, 0, 1920, 1080)),
+        media_manager=FakeMedia(),
+        model_fn=fake_model,
+    )
+    assert res == {"verified": True, "steps": 5, "output": "Paused and closed Spotify."}
+    assert states[0]["now_playing"] == {"title": "Bluebird", "status": "Playing", "source": "Spotify"}
+    assert "warning" not in states[1]
+    assert "warning" in states[2]
+    assert media_calls == [("pause", "Spotify")]
+    assert closed == [("Spotify", fg)]
