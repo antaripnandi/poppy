@@ -383,6 +383,7 @@ class LiveBubble(CursorBubble):
 
 
 class LiveAssistant(QObject):
+    active_changed = Signal(bool)
     stop_worker = Signal()
     mute_worker = Signal(bool)
     send_response = Signal(object)
@@ -468,6 +469,7 @@ class LiveAssistant(QObject):
                 self._start_pending = key, config, tavily
             return
         self._active = True
+        self.active_changed.emit(True)
         self._muted = False
         self._voice_open = False
         self._provider_activity = False
@@ -1826,6 +1828,7 @@ class LiveAssistant(QObject):
                 self._bubble.hide()
             return
         self._active = False
+        self.active_changed.emit(False)
         self._cancel_all(reply=False)
         self._plan_key = ""
         if self._picker is not None:
@@ -1842,6 +1845,7 @@ class LiveAssistant(QObject):
         if self._active:
             self._device_refresh.stop()
             self._active = False
+            self.active_changed.emit(False)
             self._cancel_all(reply=False)
             if self._picker is not None:
                 self._picker.reject()

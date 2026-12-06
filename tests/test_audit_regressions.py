@@ -857,7 +857,8 @@ def test_settings_window_first_run_wizard_and_agent_config(audit_app):
         assert win._save_settings() is True
         assert win.config["setup_completed"] is True
         assert win.config["agent"] == {
-            "backend": "agy", "model": "gemini-4-hydrogen-medium", "effort": "medium", "primary": True,
+            "backend": "agy", "model": "gemini-4-hydrogen-medium", "effort": "medium",
+            "primary": True, "wake_word": True,
         }
         win.chk_agent_primary.setChecked(False, animate=False)
         assert win._save_settings() is True
@@ -1069,3 +1070,55 @@ def test_hands_free_run_desktop_task_delegates_to_agy(audit_app, monkeypatch):
     assistant._cancel_all(reply=True)
     assert active_agent_call.cancelled.is_set()
     notch.close()
+
+
+def test_wake_word_matching_and_controller_dispatch(audit_app):
+    from pathlib import Path
+    from PySide6.QtWidgets import QWidget
+    from poppy.core.wake_word import matches_wake_phrase
+    from poppy.ui.actions import ActionController
+    from poppy.ui.settings_window import SettingsWindow
+
+    assert matches_wake_phrase("Hey Poppy") is True
+    assert matches_wake_phrase("okay poppy!") is True
+    assert matches_wake_phrase("open spotify") is False
+
+    notch = QWidget()
+    notch.config = {"agent": {"backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "low", "primary": True, "wake_word": True}}
+    notch.dictation = SimpleNamespace(recording=False)
+    ctrl = ActionController(notch, lambda _tab: None)
+    ctrl._config = {"live_assistant": True}
+    ctrl._keys = {"gemini": ["test-key"]}
+
+    toggled = []
+    paused_calls = []
+    ctrl._toggle_conversation = lambda: toggled.append(True)
+    ctrl._wake.set_paused = lambda p: paused_calls.append(p)
+
+    ctrl._on_wake_word("Hey Poppy")
+    assert toggled == [True]
+    assert paused_calls == [True]
+
+    ctrl._conversation._active = True
+    ctrl._on_wake_word("Hey Poppy")
+    assert toggled == [True]
+    notch.close()
+
+    parent = QWidget()
+    win = SettingsWindow(config={
+        "appearance": {"layout": "Classic"},
+        "dictation": {},
+        "agent": {"wake_word": False},
+    }, parent=parent)
+    assert win.chk_wake_word.isChecked() is False
+    win.chk_wake_word.setChecked(True, animate=False)
+    saved = []
+    win.settings_saved.connect(saved.append)
+    win._save_settings()
+    assert saved[-1]["agent"]["wake_word"] is True
+    win.close()
+    parent.close()
+
+    iss = (Path(__file__).resolve().parents[1] / "packaging" / "poppy.iss").read_text(encoding="utf-8")
+    assert r'Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"' in iss
+    assert 'ValueName: "Poppy"' in iss

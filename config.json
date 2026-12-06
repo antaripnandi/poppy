@@ -158,6 +158,7 @@
     "backend": "agy",
     "model": "gemini-4-hydrogen-low",
     "effort": "low",
-    "primary": true
+    "primary": true,
+    "wake_word": true
   }
 }

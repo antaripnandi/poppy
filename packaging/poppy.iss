@@ -32,6 +32,9 @@ Source: "{#PayloadPath}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdir
 Name: "{group}\Poppy"; Filename: "{app}\Poppy.exe"
 Name: "{autodesktop}\Poppy"; Filename: "{app}\Poppy.exe"; Tasks: desktopicon
 
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Poppy"; ValueData: """{app}\Poppy.exe"""; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\Poppy.exe"; Description: "Launch Poppy"; Flags: postinstall nowait skipifsilent
 

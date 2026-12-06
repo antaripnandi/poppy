@@ -25,6 +25,7 @@ from poppy.core.pomodoro import PomoState
 from poppy.core.live_desktop import detect_agent_cli, run_agent_task
 from poppy.core.storage import data_path, tavily_key, write_json
 from poppy.core.system_features import AppLauncherIndexer
+from poppy.core.wake_word import WakeWordListener
 from poppy.ui.components import IconButton
 from poppy.ui.cursor_bubble import CursorBubble
 from poppy.ui.icons import Icons
@@ -102,6 +103,9 @@ class ActionController(QObject):
         self._panel = None
         self._assistant = None
         self._conversation = LiveAssistant(notch, open_tab)
+        self._wake = WakeWordListener(self)
+        self._wake.detected.connect(self._on_wake_word)
+        self._conversation.active_changed.connect(self._on_conversation_active)
         self._config = None
         self._keys = {}
         self._provider = ""
@@ -150,8 +154,24 @@ class ActionController(QObject):
     def _live_available(self):
         return bool(self._keys.get("gemini") and self._config.get("live_assistant", True))
 
+    def _sync_wake_word(self):
+        enabled = bool(self._config and self._live_available() and self._agent_config().get("wake_word", True))
+        self._wake.set_enabled(enabled)
+        self._wake.set_paused(bool(self._conversation.active or self._mic is not None))
+
+    def _on_conversation_active(self, active):
+        self._wake.set_paused(bool(active or self._mic is not None))
+
+    def _on_wake_word(self, _phrase=""):
+        if (not self._live_available() or self._conversation.active or self._mic is not None
+                or self._notch.dictation.recording):
+            return
+        self._wake.set_paused(True)
+        self._toggle_conversation()
+
     def configure(self, config):
         if config == self._config:
+            self._sync_wake_word()
             return
         self.suspend()
         self._config = dict(config)
@@ -175,6 +195,7 @@ class ActionController(QObject):
                 setattr(self, attr, False)
             elif not active and enabled:
                 setattr(self, attr, native.register_extra_shortcut(self._session_hwnd, hotkey))
+        self._sync_wake_word()
         self._render()
 
     def _hint(self):
@@ -239,6 +260,7 @@ class ActionController(QObject):
             self._assistant.ask()
 
     def suspend(self):
+        self._wake.stop()
         self._conversation.hang_up()
         self.reset()
         self._scheduled_timer.stop()
