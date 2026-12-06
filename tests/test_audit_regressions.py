@@ -1039,3 +1039,24 @@ def test_hands_free_run_desktop_task_delegates_to_agy(audit_app, monkeypatch):
             "desktop_prompt": True, "continue_session": False,
         },
     )]
+
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QWidget
+
+    notch = QWidget()
+    notch.config = {"agent": {"backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "low", "primary": True}}
+    assistant = LiveAssistant(notch, lambda _tab: None)
+    assistant._active = True
+    assistant._foreground = assistant._focus = assistant._window = assistant._edit = assistant._file = assistant._research = None
+    assistant._pending_urls = {}
+    worked_results = []
+    assistant.worked.connect(lambda c, r, _loc: worked_results.append((c.id, r)))
+    call2 = Call("d2", "run_desktop_task", args, Event(), 0.0)
+    assistant._dispatch(call2)
+    loop = QEventLoop()
+    QTimer.singleShot(150, loop, loop.quit)
+    loop.exec()
+    assert len(worked_results) == 1 and worked_results[0] == (
+        "d2", {"verified": True, "cli": "Antigravity CLI", "output": "Playing Bluebird."},
+    )
+    notch.close()

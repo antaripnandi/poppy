@@ -1372,14 +1372,6 @@ class LiveAssistant(QObject):
             })
             return
         agent_task = None
-        if name == "run_desktop_task":
-            res = desktop.run_agent_task(
-                args["task"], cancel, backend=self._agent_backend, model=self._agent_model,
-                effort=self._agent_effort, desktop_prompt=True, continue_session=self._agent_has_turn,
-            )
-            if res.get("verified"):
-                self._agent_has_turn = True
-            return res, None
         if name == "confirm_agent_task":
             pending, self._pending_agent = self._pending_agent, None
             if pending is None or time.monotonic() >= pending[1]:
