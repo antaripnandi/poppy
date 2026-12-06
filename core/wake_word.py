@@ -77,9 +77,25 @@ class WakeWordListener(QObject):
 
     def _run(self) -> None:
         try:
+            import pythoncom
+        except ImportError:
+            pythoncom = None
+
+        initialized = False
+        try:
+            if pythoncom is not None:
+                try:
+                    pythoncom.CoInitializeEx(pythoncom.COINIT_MULTITHREADED)
+                    initialized = True
+                except pythoncom.com_error as exc:
+                    if exc.hresult != -2147417850:  # RPC_E_CHANGED_MODE
+                        raise
             asyncio.run(self._listen_loop())
         except Exception as exc:
             _LOG.warning("Wake-word listener exited: %s", exc)
+        finally:
+            if initialized and pythoncom is not None:
+                pythoncom.CoUninitialize()
 
     async def _listen_loop(self) -> None:
         import winsdk.windows.media.speechrecognition as sr

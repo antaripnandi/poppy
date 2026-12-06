@@ -1122,3 +1122,41 @@ def test_wake_word_matching_and_controller_dispatch(audit_app):
     iss = (Path(__file__).resolve().parents[1] / "packaging" / "poppy.iss").read_text(encoding="utf-8")
     assert r'Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"' in iss
     assert 'ValueName: "Poppy"' in iss
+
+
+def test_agent_bridge_server_and_wake_com_mta(tmp_path, monkeypatch, audit_app):
+    import pythoncom
+    from poppy.core import agent_bridge, storage, wake_word
+
+    monkeypatch.setattr(storage, "data_path", lambda name: tmp_path / name)
+    monkeypatch.setattr(agent_bridge, "_dispatch_cli_tool", lambda argv: {"verified": True, "echo": argv})
+    monkeypatch.delenv("POPPY_AGENT_BRIDGE_PORT", raising=False)
+    monkeypatch.delenv("POPPY_AGENT_BRIDGE_TOKEN", raising=False)
+
+    with agent_bridge.AgentBridgeServer() as env:
+        port = env["POPPY_AGENT_BRIDGE_PORT"]
+        token = env["POPPY_AGENT_BRIDGE_TOKEN"]
+        assert (tmp_path / "agent-bridge.json").is_file()
+        assert agent_bridge._forward_to_bridge(["open-app", "Spotify"], port=port, token=token) == {
+            "verified": True, "echo": ["open-app", "Spotify"],
+        }
+        # Fallback via agent-bridge.json when env vars are unset
+        assert agent_bridge._forward_to_bridge(["list-windows"]) == {
+            "verified": True, "echo": ["list-windows"],
+        }
+        assert agent_bridge._forward_to_bridge(["list-windows"], port=port, token="bad-token") == {
+            "error": "unauthorized",
+        }
+    assert not (tmp_path / "agent-bridge.json").exists()
+
+    calls = []
+    monkeypatch.setattr(pythoncom, "CoInitializeEx", lambda mode: calls.append(("init", mode)))
+    monkeypatch.setattr(pythoncom, "CoUninitialize", lambda: calls.append(("uninit", None)))
+
+    async def noop_listen():
+        return None
+
+    listener = wake_word.WakeWordListener()
+    listener._listen_loop = noop_listen
+    listener._run()
+    assert calls == [("init", pythoncom.COINIT_MULTITHREADED), ("uninit", None)]

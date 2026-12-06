@@ -441,6 +441,7 @@ def _desktop_agent_prompt(task: str) -> str:
         f"- {bridge} shortcut <keys>  (ctrl+k, ctrl+l, ctrl+f, enter, space, tab, escape, alt+left)\n"
         f"- {bridge} media <play|pause|toggle|next|previous>\n"
         f"- {bridge} screenshot\n"
+        f"- {bridge} copy-text <text>\n"
         "Complete every needed step in one pass before replying. "
         "Example to search & play in Spotify: run open-app Spotify, shortcut ctrl+k, "
         "type-text \"<song>\" --enter, or use screenshot + click-point if needed. "
@@ -460,7 +461,11 @@ def run_agent_task(task, cancel, *, cwd=None, backend=_DEFAULT_AGENT_BACKEND, mo
     active_effort = (effort or _DEFAULT_AGENT_EFFORT).strip().casefold()
     if cancel.is_set():
         return {"error": "cancelled"}
+    from contextlib import ExitStack
+    from poppy.core.agent_bridge import AgentBridgeServer
+
     prompt = _desktop_agent_prompt(task) if desktop_prompt else task
+    bridge_env = {}
 
     def _build_cmd(use_continue: bool):
         if label == "Antigravity CLI":
@@ -482,12 +487,14 @@ def run_agent_task(task, cancel, *, cwd=None, backend=_DEFAULT_AGENT_BACKEND, mo
 
     def _invoke(use_continue: bool):
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        extra = {"env": {**os.environ, **bridge_env}} if bridge_env else {}
         proc = None
         try:
             proc = subprocess.Popen(
                 _build_cmd(use_continue), cwd=cwd or str(Path.home()),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", creationflags=flags,
+                **extra,
             )
             deadline = time.monotonic() + 90
             while proc.poll() is None:
@@ -506,13 +513,16 @@ def run_agent_task(task, cancel, *, cwd=None, backend=_DEFAULT_AGENT_BACKEND, mo
                 proc.kill()
 
     try:
-        rc, err, text = _invoke(continue_session and label in {"Antigravity CLI", "Claude Code"})
-        if err:
-            return {"error": err}
-        if rc != 0 and continue_session and label in {"Antigravity CLI", "Claude Code"}:
-            rc, err, text = _invoke(False)
+        with ExitStack() as stack:
+            if desktop_prompt:
+                bridge_env = stack.enter_context(AgentBridgeServer())
+            rc, err, text = _invoke(continue_session and label in {"Antigravity CLI", "Claude Code"})
             if err:
                 return {"error": err}
+            if rc != 0 and continue_session and label in {"Antigravity CLI", "Claude Code"}:
+                rc, err, text = _invoke(False)
+                if err:
+                    return {"error": err}
         if rc != 0:
             return {"error": "agent_task_failed", "cli": label, "model": active_model, "output": text[:1500]}
         return {"verified": True, "cli": label, "model": active_model, "effort": active_effort,
