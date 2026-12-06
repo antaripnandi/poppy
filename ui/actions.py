@@ -148,8 +148,6 @@ class ActionController(QObject):
         return agent.get("primary") is True and detect_agent_cli(agent.get("backend", "agy")) is not None
 
     def _live_available(self):
-        if self._agent_primary_available():
-            return False
         return bool(self._keys.get("gemini") and self._config.get("live_assistant", True))
 
     def configure(self, config):
@@ -180,16 +178,15 @@ class ActionController(QObject):
         self._render()
 
     def _hint(self):
-        if self._agent_primary_available():
-            backend = self._agent_config().get("backend", "agy")
-            if self._shortcut and self._provider:
-                return f"Hold Ctrl+Alt+A or type a command ({backend} CLI)."
-            return f"Type a command for {backend} CLI." if not self._provider else f"Speak or type a command ({backend} CLI)."
         if not self._provider:
-            return "Type a command. Add a Gemini or Groq key in Voice typing to speak."
+            return "Type a command for agy CLI. Add a Gemini or Groq key in Voice typing to speak." if self._agent_primary_available() else "Type a command. Add a Gemini or Groq key in Voice typing to speak."
         if not self._session_hwnd:
             return "Type a command. Windows session notifications are unavailable."
         if self._live_available():
+            if self._agent_primary_available():
+                backend = self._agent_config().get("backend", "agy")
+                return (f"Press Ctrl+Alt+A once for hands-free voice ({backend} CLI)." if self._shortcut
+                        else f"Choose Speak for hands-free voice ({backend} CLI).")
             return "Press Ctrl+Alt+A once to start or end a live conversation." if self._shortcut else (
                 "Choose Speak to start a live Gemini conversation.")
         provider = _PROVIDERS[self._provider]

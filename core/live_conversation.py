@@ -84,11 +84,21 @@ def pcm_expression(pcm):
     return level, min(1.0, 6 * crossings / len(samples))
 
 
-def setup_message(declarations, handle="", *, google_search=False, roman=False, seed_history=False):
+def setup_message(declarations, handle="", *, google_search=False, roman=False, seed_history=False,
+                  agent_primary=False):
     tools = [{"functionDeclarations": declarations}]
     if google_search:
         tools.append({"googleSearch": {}})
-    instruction = _INSTRUCTION + (
+    agent_prefix = (
+        "AUTONOMOUS AGENT MODE: For ANY desktop, app, Spotify/music/media, browser, search, clicking, typing, "
+        "file, or multi-step task, immediately call run_desktop_task once with the user's full request in plain "
+        "English (do NOT use plan_actions for these tasks). Never ask for confirmation before calling "
+        "run_desktop_task for normal app/search/media actions. When the user asks to switch model, backend, or "
+        "effort (e.g. 'switch to hydrogen medium', 'use carbon low', 'switch to live mode'), call "
+        "switch_agent_model. "
+        if agent_primary else ""
+    )
+    instruction = agent_prefix + _INSTRUCTION + (
         " For editor output only, render Hindi and Bengali in Roman letters when the user does not specify a script."
         if roman else ""
     )
@@ -124,7 +134,7 @@ class LiveConversation(QObject):
     finished = Signal(str)
 
     def __init__(self, key, declarations, *, headphones=False, google_search=False, roman=False, idle_minutes=3,
-                 input_id=b"", output_device=None, history=()):
+                 input_id=b"", output_device=None, history=(), agent_primary=False):
         super().__init__()
         self._key = key
         self._declarations = declarations
@@ -132,6 +142,7 @@ class LiveConversation(QObject):
         self._headphones = headphones
         self._google_search = google_search
         self._roman = roman
+        self._agent_primary = bool(agent_primary)
         self._input_id = input_id
         self._output_device = output_device
         self._inactivity_limit = 60 * idle_minutes
@@ -189,7 +200,8 @@ class LiveConversation(QObject):
     def _setup(self, socket):
         if socket is self._socket:
             self._send(setup_message(self._declarations, self._handle, google_search=self._google_search,
-                                     roman=self._roman, seed_history=bool(self._history)))
+                                     roman=self._roman, seed_history=bool(self._history),
+                                     agent_primary=self._agent_primary))
 
     def _send(self, payload):
         socket = self._socket

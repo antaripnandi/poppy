@@ -815,15 +815,18 @@ def test_switch_agent_model_validation_and_oral_dispatch(audit_app):
         _agent_backend="agy",
         _agent_model="gemini-4-hydrogen-low",
         _agent_effort="low",
+        _agent_primary=False,
         _app_control=True,
         _bubble=None,
         _result=lambda call, payload: results.append(payload),
     )
     call = Call("c1", "switch_agent_model", {"backend": "agy", "model": "hydrogen low", "effort": "medium"}, Event(), 0.0)
     LiveAssistant._dispatch(dummy, call)
-    assert notch.config["agent"] == {"backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "medium"}
+    assert notch.config["agent"] == {
+        "backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "medium", "primary": True,
+    }
     assert results[-1] == {
-        "verified": True, "backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "medium",
+        "verified": True, "backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "medium", "primary": True,
     }
 
 
@@ -957,8 +960,9 @@ def test_action_controller_routes_to_agent_primary_and_switches_orally(audit_app
     controller = actions_mod.ActionController(parent, lambda _: None)
     monkeypatch.setattr(actions_mod, "detect_agent_cli", lambda _pref="auto": ("Antigravity CLI", "C:/bin/agy.exe"))
     controller.configure({"protected_keys": "", "live_assistant": True})
+    controller._keys = {"gemini": ["fake-gemini-key"]}
     assert controller._agent_primary_available() is True
-    assert controller._live_available() is False
+    assert controller._live_available() is True
 
     seen = []
     monkeypatch.setattr(
@@ -989,3 +993,49 @@ def test_action_controller_routes_to_agent_primary_and_switches_orally(audit_app
 
     controller.close()
     parent.close()
+
+
+def test_hands_free_run_desktop_task_delegates_to_agy(audit_app, monkeypatch):
+    from poppy.core import live_desktop
+    from poppy.core.live_conversation import setup_message
+    from poppy.core.live_tools import arguments, declarations, local_permission
+    from poppy.ui.live_assistant import Call, LiveAssistant
+
+    decls = declarations(False, app_control=True, planned_only=True)
+    names = {item["name"] for item in decls}
+    assert "run_desktop_task" in names
+    assert "switch_agent_model" in names
+
+    msg = setup_message(decls, agent_primary=True)
+    instr = msg["setup"]["systemInstruction"]["parts"][0]["text"]
+    assert "AUTONOMOUS AGENT MODE" in instr and "run_desktop_task" in instr
+
+    args = arguments("run_desktop_task", {"task": "Open Spotify and play Bluebird"}, tavily=False)
+    assert args == {"task": "Open Spotify and play Bluebird"}
+    assert local_permission("run_desktop_task", args, "Open Spotify and play Bluebird",
+                            prior_urls={}, prior_file=None) is True
+
+    calls = []
+    monkeypatch.setattr(
+        live_desktop, "run_agent_task",
+        lambda task, cancel, **kwargs: calls.append((task, kwargs)) or {
+            "verified": True, "cli": "Antigravity CLI", "output": "Playing Bluebird.",
+        },
+    )
+    dummy = SimpleNamespace(
+        _agent_backend="agy",
+        _agent_model="gemini-4-hydrogen-low",
+        _agent_effort="low",
+        _agent_has_turn=False,
+    )
+    call = Call("d1", "run_desktop_task", args, Event(), 0.0)
+    res, local = LiveAssistant._run_tool(dummy, call, None, None, None, None, None, None, (), None)
+    assert local is None and res["verified"] is True
+    assert dummy._agent_has_turn is True
+    assert calls == [(
+        "Open Spotify and play Bluebird",
+        {
+            "backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "low",
+            "desktop_prompt": True, "continue_session": False,
+        },
+    )]

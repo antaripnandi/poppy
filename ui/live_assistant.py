@@ -57,7 +57,7 @@ _PLAN_OFFLINE_CHECKS = _PLAN_OBSERVATIONS | {
     "open_app", "switch_window", "tab_action", "switch_browser_tab", "open_page",
     "act_in_app", "click_visual", "press_shortcut", "insert_text", "scroll_window",
     "system_volume", "system_brightness", "media_playback", "focus_timer", "sticky_note", "pin_avatar",
-    "save_recipe", "run_recipe", "switch_agent_model",
+    "save_recipe", "run_recipe", "switch_agent_model", "run_desktop_task",
 }
 
 
@@ -416,6 +416,8 @@ class LiveAssistant(QObject):
         self._agent_backend = "agy"
         self._agent_model = "gemini-4-hydrogen-low"
         self._agent_effort = "low"
+        self._agent_primary = False
+        self._agent_has_turn = False
         self._last_scroll = None
         self._muted = False
         self._voice_open = False
@@ -497,6 +499,14 @@ class LiveAssistant(QObject):
             self._agent_backend = str(agent_cfg.get("backend") or "agy")
             self._agent_model = str(agent_cfg.get("model") or "gemini-4-hydrogen-low")
             self._agent_effort = str(agent_cfg.get("effort") or "low")
+            try:
+                cli_ok = desktop.detect_agent_cli(self._agent_backend) is not None
+            except TypeError:
+                cli_ok = desktop.detect_agent_cli() is not None
+            self._agent_primary = bool(agent_cfg.get("primary", False)) and cli_ok
+        else:
+            self._agent_primary = False
+        self._agent_has_turn = False
         self._last_scroll = None
         self._window = self._edit = self._file = None
         self._named_destination = False
@@ -533,7 +543,8 @@ class LiveAssistant(QObject):
             idle_minutes=config.get("live_idle_minutes") if config.get("live_idle_minutes") in (1, 3, 5) else 3,
             input_id=bytes(self._devices.defaultAudioInput().id()),
             output_device=self._devices.defaultAudioOutput(),
-            history=self._history.exchanges if self._history is not None else ())
+            history=self._history.exchanges if self._history is not None else (),
+            agent_primary=self._agent_primary)
         worker.moveToThread(thread)
         self.send_audio_devices.connect(worker.update_audio_devices)
         thread.started.connect(worker.start, Qt.ConnectionType.QueuedConnection)
@@ -1309,7 +1320,14 @@ class LiveAssistant(QObject):
             self._result(call, {"error": "recipe_not_found"})
             return
         if name == "switch_agent_model":
-            backend = args.get("backend") or self._agent_backend
+            requested_backend = args.get("backend")
+            if requested_backend == "live":
+                self._agent_primary = False
+                backend = self._agent_backend
+            else:
+                backend = requested_backend or self._agent_backend
+                if requested_backend in {"agy", "gemini", "claude", "auto"}:
+                    self._agent_primary = True
             model = _normalize_agent_model(args["model"]) if args.get("model") else self._agent_model
             effort = args.get("effort") or self._agent_effort
             self._agent_backend, self._agent_model, self._agent_effort = backend, model, effort
@@ -1317,16 +1335,20 @@ class LiveAssistant(QObject):
             if isinstance(notch_cfg, dict):
                 agent_cfg = notch_cfg.setdefault("agent", {})
                 if isinstance(agent_cfg, dict):
-                    agent_cfg.update(backend=backend, model=model, effort=effort)
+                    agent_cfg.update(backend=backend, model=model, effort=effort, primary=self._agent_primary)
                 try:
                     write_json(data_path("config.json"), notch_cfg)
                 except OSError:
                     pass
             if self._bubble is not None:
-                self._feedback = f"Agent: {backend} · {model} ({effort})"
+                self._feedback = (
+                    "Switched to Gemini Live mode" if requested_backend == "live"
+                    else f"Agent: {backend} · {model} ({effort})"
+                )
                 self._feedback_timer.start(3600)
                 self._bubble.show_status(self._feedback)
-            self._result(call, {"verified": True, "backend": backend, "model": model, "effort": effort})
+            self._result(call, {"verified": True, "backend": backend, "model": model, "effort": effort,
+                                "primary": self._agent_primary})
             return
         if name == "prepare_agent_task":
             self._pending_agent = self._pending_recycle = self._pending_click = self._pending_enter = None
@@ -1350,6 +1372,14 @@ class LiveAssistant(QObject):
             })
             return
         agent_task = None
+        if name == "run_desktop_task":
+            res = desktop.run_agent_task(
+                args["task"], cancel, backend=self._agent_backend, model=self._agent_model,
+                effort=self._agent_effort, desktop_prompt=True, continue_session=self._agent_has_turn,
+            )
+            if res.get("verified"):
+                self._agent_has_turn = True
+            return res, None
         if name == "confirm_agent_task":
             pending, self._pending_agent = self._pending_agent, None
             if pending is None or time.monotonic() >= pending[1]:
@@ -1425,9 +1455,13 @@ class LiveAssistant(QObject):
             self._last_scroll = (target, direction, time.monotonic()) if dispatched else None
             self._result(call, {"scroll_dispatched": dispatched, "verified": False})
             return
-        self._status("Searching" if name in {"search_web", "extract_page", "get_weather", "find_file"} else "Working")
+        self._status(
+            f"Working ({self._agent_model})" if name == "run_desktop_task"
+            else "Searching" if name in {"search_web", "extract_page", "get_weather", "find_file"}
+            else "Working"
+        )
         call.deadline = time.monotonic() + (
-            95 if name == "confirm_agent_task" else 12 if TOOLS[name].background else 9 if name == "open_app" else 6
+            95 if name in {"confirm_agent_task", "run_desktop_task"} else 12 if TOOLS[name].background else 9 if name == "open_app" else 6
         )
         self._jobs[call.id] = call
         foreground, focus, window, edit, file = self._foreground, self._focus, self._window, self._edit, self._file
@@ -1579,6 +1613,14 @@ class LiveAssistant(QObject):
             return desktop.live_accessibility.click_control(
                 click_target[0], click_target[1], cancel, approved=click_target,
                 **({"pointer": "click"} if len(click_target) == 5 else {}))
+        if name == "run_desktop_task":
+            res = desktop.run_agent_task(
+                args["task"], cancel, backend=self._agent_backend, model=self._agent_model,
+                effort=self._agent_effort, desktop_prompt=True, continue_session=self._agent_has_turn,
+            )
+            if res.get("verified"):
+                self._agent_has_turn = True
+            return res, None
         if name == "confirm_agent_task":
             if isinstance(agent_task, tuple):
                 task, backend, model, effort = agent_task

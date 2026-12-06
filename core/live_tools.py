@@ -83,8 +83,13 @@ TOOLS = {
     "confirm_agent_task": Tool("Execute the prepared local agent CLI task after a separate spoken affirmative."),
     "switch_agent_model": Tool(
         "Switch Poppy's local CLI agent backend, model, or reasoning effort when asked orally "
-        "(e.g. 'switch to hydrogen low', 'use agy', 'switch to claude', 'set effort to medium').",
+        "(e.g. 'switch to hydrogen low', 'use agy', 'switch to live mode', 'switch to claude', 'set effort to medium').",
         (("backend?", 16), ("model?", 40), ("effort?", 10)),
+    ),
+    "run_desktop_task": Tool(
+        "Delegate any desktop, app, media/Spotify, browser, clicking, typing, file, or multi-step task "
+        "directly to Poppy's autonomous local AI agent (agy CLI) to execute end-to-end.",
+        (("task", 600),),
     ),
     "save_recipe": Tool("Save the most recent multi-step desktop workflow under a short name for quick replay.",
                         (("name", 60),)),
@@ -130,7 +135,7 @@ _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
                 ("move_pointer", "direction"): ["left", "right", "up", "down", "center", *POINTER_CORNERS],
                 ("pin_avatar", "corner"): ["top-left", "top-right", "bottom-left", "bottom-right", "follow"],
                 ("scroll_window", "direction"): ["up", "down", "same"],
-                ("switch_agent_model", "backend"): ["auto", "agy", "gemini", "claude"],
+                ("switch_agent_model", "backend"): ["auto", "agy", "gemini", "claude", "live"],
                 ("switch_agent_model", "effort"): ["low", "medium", "high"]}
 APP_CONTROL = frozenset({"act_in_app", "click_visual", "press_shortcut", "confirm_click", "press_enter", "tab_action"})
 CONFIRM_TOOLS = frozenset({"confirm_click", "confirm_recycle", "confirm_agent_task"})
@@ -147,7 +152,10 @@ def declarations(tavily, *, app_control=False, planned_only=False):
     available = available_tools(tavily, app_control)
     names = [name for name in available if name not in CONFIRM_TOOLS | {"end_session"}]
     fields = {field.rstrip("?") for name in names for field, _ in available[name].fields}
-    direct = CONFIRM_TOOLS | {"press_enter", "end_session", "get_weather", "search_web", "extract_page"}
+    direct = CONFIRM_TOOLS | {
+        "press_enter", "end_session", "get_weather", "search_web", "extract_page",
+        "run_desktop_task", "switch_agent_model",
+    }
     catalog = " ".join(f"{name}({', '.join(field for field, _ in available[name].fields)}). "
                        f"{available[name].description}" for name in names) if planned_only else ""
     return [{
@@ -460,7 +468,9 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return words(speech) in {"confirm agent task", "confirm run"}
     if name == "switch_agent_model":
         return said(("switch", "change", "use", "set", "hydrogen", "carbon", "neon",
-                     "agy", "antigravity", "gemini", "claude", "effort", "low", "medium", "high"))
+                     "agy", "antigravity", "gemini", "claude", "live", "effort", "low", "medium", "high"))
+    if name == "run_desktop_task":
+        return bool(words(args.get("task", "")))
     if name == "save_recipe":
         return said(("save", "remember", "keep", "store")) and said(("workflow", "recipe", "steps", "routine", "macro"))
     if name == "run_recipe":
