@@ -28,6 +28,7 @@ from poppy.ui.components import ToggleSwitch, SettingRow, ScrollArea, ClickableS
 from poppy.ui.app_icons import app_icon
 from poppy.ui.weather_location import WeatherLocationEdit
 from poppy.core.spotify_playback import SpotifyPlayback
+from poppy.core.live_desktop import available_agent_clis, detect_agent_cli
 from poppy.ui.spotify_controls import SpotifyAccountControls
 from poppy.ui.dictation_settings import DictationSettings
 from poppy.ui.pill_fonts import (
@@ -296,12 +297,17 @@ class SettingsWindow(QWidget):
     appearance_live_updated = Signal(dict)
     screentime_reset_requested = Signal()
     update_check_requested = Signal()
+    _SETUP_ORDER = (
+        "Voice typing", "Appearance", "Tools", "Behavior", "Notifications",
+        "Music", "Weather", "Screen time", "Timer", "Discord", "System", "About",
+    )
 
-    def __init__(self, config: dict = None, parent=None, *, spotify=None, dictation_status=None):
+    def __init__(self, config: dict = None, parent=None, *, spotify=None, dictation_status=None, first_run: bool = False):
         super().__init__(parent)
         self._spotify_playback = spotify if spotify is not None else SpotifyPlayback(self)
         self.voice_typing = DictationSettings(dictation_status)
         self.config = config or {}
+        self._first_run = bool(first_run)
         self.setWindowTitle("Poppy Settings")
         self.resize(860, 640)
         self.setMinimumSize(720, 480)
@@ -317,6 +323,7 @@ class SettingsWindow(QWidget):
         self._preview_timer.timeout.connect(self._on_live_appearance_change)
         self._init_ui()
         self._load_values()
+        self.set_first_run(self._first_run)
         self._last_preview = self._appearance_values()
 
     def _init_ui(self):
@@ -463,6 +470,37 @@ class SettingsWindow(QWidget):
         right_layout = QVBoxLayout(right_container)
         right_layout.setContentsMargins(28, 26, 24, 18)
         right_layout.setSpacing(12)
+
+        self.setup_banner = QFrame()
+        set_widget_style(self.setup_banner, """
+            QFrame {
+                background-color: rgba(58, 139, 115, 0.14);
+                border: 1px solid rgba(58, 139, 115, 0.45);
+                border-radius: 10px;
+            }
+        """)
+        banner_layout = QHBoxLayout(self.setup_banner)
+        banner_layout.setContentsMargins(14, 10, 14, 10)
+        banner_layout.setSpacing(12)
+        banner_text = QVBoxLayout()
+        banner_text.setSpacing(2)
+        lbl_setup_title = QLabel("Welcome to Poppy")
+        set_widget_style(lbl_setup_title, "font-size: 14px; font-weight: 600; color: #eef0f0; background: transparent; border: none;")
+        lbl_setup_sub = QLabel("Set up your API keys, AI agent, appearance, and features — or jump straight to any section on the left.")
+        set_widget_style(lbl_setup_sub, "font-size: 11px; color: #b7c2c0; background: transparent; border: none;")
+        self.lbl_setup_step = QLabel("")
+        self.lbl_setup_step.setProperty("singleLine", True)
+        set_widget_style(self.lbl_setup_step, "font-size: 11px; font-weight: 600; color: #74d4b7; background: transparent; border: none;")
+        banner_text.addWidget(lbl_setup_title)
+        banner_text.addWidget(lbl_setup_sub)
+        banner_text.addWidget(self.lbl_setup_step)
+        banner_layout.addLayout(banner_text, 1)
+        self.btn_skip_setup = QPushButton("Skip setup")
+        self.btn_skip_setup.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_skip_setup.clicked.connect(self._skip_setup)
+        banner_layout.addWidget(self.btn_skip_setup)
+        self.setup_banner.hide()
+        right_layout.addWidget(self.setup_banner)
 
         self.stack = QStackedWidget()
         self.no_search_results = QLabel("No matching settings")
@@ -1207,7 +1245,12 @@ class SettingsWindow(QWidget):
         btn_updates.clicked.connect(self.update_check_requested)
         self.chk_update_notifications = ToggleSwitch(checked=True)
 
+        btn_setup_wizard = QPushButton("Run Setup Wizard")
+        btn_setup_wizard.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_setup_wizard.clicked.connect(lambda: self.set_first_run(True))
+
         card_abt = _create_setting_card([
+            SettingRow("Setup wizard", "Step through all keys, agent CLI, and preferences from the start", btn_setup_wizard),
             SettingRow("Configuration", "Open config.json directly in your default editor", btn_open_cfg),
             SettingRow("App folder", "Browse the Poppy installation", btn_open_folder),
             SettingRow("User data", "Open the local folder for settings, notes and history", btn_open_data),
@@ -1218,6 +1261,61 @@ class SettingsWindow(QWidget):
         l_abt.addStretch()
 
         self.stack.addWidget(_make_scroll_area(page_abt))
+
+        # Voice typing + Local Agent CLI page
+        lbl_agent_hdr = QLabel("Local Agent CLI (Desktop & Coding)")
+        set_widget_style(lbl_agent_hdr, "font-size: 16px; font-weight: 600; color: #eef0f0;")
+        lbl_agent_sub = QLabel("Choose which installed AI CLI and default model run complex tasks, or switch orally by voice.")
+        set_widget_style(lbl_agent_sub, "font-size: 12px; color: #9ca3a5;")
+
+        self.combo_agent_backend = QComboBox()
+        self.combo_agent_backend.addItem("Antigravity CLI (agy)", "agy")
+        self.combo_agent_backend.addItem("Auto (agy → gemini → claude)", "auto")
+        self.combo_agent_backend.addItem("Gemini CLI", "gemini")
+        self.combo_agent_backend.addItem("Claude Code", "claude")
+        self.combo_agent_backend.setAccessibleName("Agent CLI backend")
+        self.combo_agent_backend.currentIndexChanged.connect(self._refresh_agent_detection)
+
+        self.combo_agent_model = QComboBox()
+        self.combo_agent_model.setEditable(True)
+        self.combo_agent_model.addItems([
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-carbon-low",
+            "gemini-4-neon-low",
+            "claude-sonnet-5-5-low",
+        ])
+        self.combo_agent_model.setAccessibleName("Agent default model")
+
+        self.combo_agent_effort = QComboBox()
+        self.combo_agent_effort.addItems(["low", "medium", "high"])
+        self.combo_agent_effort.setAccessibleName("Agent reasoning effort")
+
+        self.lbl_agent_detected = QLabel("")
+        self.lbl_agent_detected.setProperty("singleLine", True)
+        set_widget_style(self.lbl_agent_detected, "font-size: 11px; color: #74d4b7; background: transparent;")
+        self.btn_refresh_agent = QPushButton("Refresh")
+        self.btn_refresh_agent.clicked.connect(self._refresh_agent_detection)
+        agent_status_wrap = QWidget()
+        set_widget_style(agent_status_wrap, "background: transparent;")
+        agent_status_l = QHBoxLayout(agent_status_wrap)
+        agent_status_l.setContentsMargins(0, 0, 0, 0)
+        agent_status_l.setSpacing(8)
+        agent_status_l.addWidget(self.lbl_agent_detected)
+        agent_status_l.addWidget(self.btn_refresh_agent)
+
+        card_agent = _create_setting_card([
+            SettingRow("Agent backend", "Preferred local CLI for multi-step desktop & coding tasks", self.combo_agent_backend),
+            SettingRow("Default model", "Default model passed to the CLI (e.g. gemini-4-hydrogen-low)", self.combo_agent_model),
+            SettingRow("Reasoning effort", "Lower effort saves quota and replies faster", self.combo_agent_effort),
+            SettingRow("Detected CLI", "Currently resolved executable on this PC", agent_status_wrap),
+        ])
+        voice_layout = self.voice_typing.layout()
+        insert_pos = max(0, voice_layout.count() - 1)
+        voice_layout.insertWidget(insert_pos, lbl_agent_hdr)
+        voice_layout.insertWidget(insert_pos + 1, lbl_agent_sub)
+        voice_layout.insertWidget(insert_pos + 2, card_agent)
         self.stack.addWidget(_make_scroll_area(self.voice_typing))
 
         right_layout.addWidget(self.stack, stretch=1)
@@ -1227,10 +1325,22 @@ class SettingsWindow(QWidget):
         bottom_bar = QHBoxLayout()
         bottom_bar.setContentsMargins(4, 4, 4, 0)
 
-        lbl_auto_save = QLabel("Close to cancel · Done to save")
-        set_widget_style(lbl_auto_save, "font-size: 10.5px; color: #939a9c; background: transparent; border: none;")
-        lbl_auto_save.setProperty("singleLine", True)
-        bottom_bar.addWidget(lbl_auto_save, 1)
+        self.lbl_footer_hint = QLabel("Close to cancel · Done to save")
+        set_widget_style(self.lbl_footer_hint, "font-size: 10.5px; color: #939a9c; background: transparent; border: none;")
+        self.lbl_footer_hint.setProperty("singleLine", True)
+        bottom_bar.addWidget(self.lbl_footer_hint, 1)
+
+        self.btn_setup_back = QPushButton("Back")
+        self.btn_setup_back.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_setup_back.clicked.connect(lambda: self._step_setup(-1))
+        self.btn_setup_back.hide()
+        bottom_bar.addWidget(self.btn_setup_back)
+
+        self.btn_setup_next = QPushButton("Next")
+        self.btn_setup_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_setup_next.clicked.connect(lambda: self._step_setup(1))
+        self.btn_setup_next.hide()
+        bottom_bar.addWidget(self.btn_setup_next)
 
         self.btn_done = QPushButton("Done")
         self.btn_done.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1268,7 +1378,60 @@ class SettingsWindow(QWidget):
 
     def _save_and_close(self):
         if self._save_settings():
+            self.set_first_run(False)
             self.close()
+
+    def set_first_run(self, enabled: bool):
+        self._first_run = bool(enabled)
+        self.setup_banner.setVisible(self._first_run)
+        self.btn_setup_back.setVisible(self._first_run)
+        self.btn_setup_next.setVisible(self._first_run)
+        self.btn_done.setText("Finish Setup" if self._first_run else "Done")
+        self.lbl_footer_hint.setText("Setup step-by-step · Finish Setup to save" if self._first_run else "Close to cancel · Done to save")
+        self.setWindowTitle("Welcome to Poppy — Initial Setup" if self._first_run else "Poppy Settings")
+        if self._first_run:
+            self.select_page(self._SETUP_ORDER[0])
+        self._update_setup_progress()
+
+    def _update_setup_progress(self):
+        if not self._first_run:
+            return
+        item = self.nav_list.currentItem()
+        name = item.text().strip() if item else self._SETUP_ORDER[0]
+        try:
+            idx = self._SETUP_ORDER.index(name)
+            self.lbl_setup_step.setText(f"Step {idx + 1} of {len(self._SETUP_ORDER)} · {name}")
+        except ValueError:
+            idx = 0
+            self.lbl_setup_step.setText(name)
+        self.btn_setup_back.setEnabled(idx > 0)
+        self.btn_setup_next.setEnabled(idx < len(self._SETUP_ORDER) - 1)
+
+    def _step_setup(self, delta: int):
+        item = self.nav_list.currentItem()
+        name = item.text().strip() if item else self._SETUP_ORDER[0]
+        idx = self._SETUP_ORDER.index(name) if name in self._SETUP_ORDER else 0
+        nxt = max(0, min(len(self._SETUP_ORDER) - 1, idx + delta))
+        self.select_page(self._SETUP_ORDER[nxt])
+
+    def _skip_setup(self):
+        self.config["setup_completed"] = True
+        try:
+            write_json(data_path("config.json"), self.config)
+        except OSError:
+            pass
+        self.set_first_run(False)
+        self.settings_saved.emit(self.config)
+        self.close()
+
+    def _refresh_agent_detection(self):
+        backend = self.combo_agent_backend.currentData() or "agy"
+        detected = detect_agent_cli(backend)
+        installed = available_agent_clis()
+        if detected:
+            self.lbl_agent_detected.setText(f"{detected[0]} ({Path(detected[1]).name}) · {len(installed)} CLI found")
+        else:
+            self.lbl_agent_detected.setText("No local CLI found (install agy, gemini, or claude)")
 
     def closeEvent(self, event):
         self._preview_timer.stop()
@@ -1362,6 +1525,7 @@ class SettingsWindow(QWidget):
             match = self._settings_search_match(row, self.search_settings.text().casefold().split())
             if isinstance(match, SettingRow):
                 self.stack.widget(row).ensureWidgetVisible(match, 0, 12)
+            self._update_setup_progress()
 
     def _settings_search_match(self, index, terms):
         if not terms:
@@ -1674,6 +1838,16 @@ class SettingsWindow(QWidget):
         self.chk_monitor_gpu.setChecked(hw_cfg.get("monitor_gpu", True), animate=False)
         self.chk_monitor_bat.setChecked(hw_cfg.get("monitor_battery", True), animate=False)
 
+        # 10. Agent CLI
+        agent_cfg = self.config.get("agent", {})
+        backend = agent_cfg.get("backend", "agy")
+        b_idx = self.combo_agent_backend.findData(backend)
+        self.combo_agent_backend.setCurrentIndex(b_idx if b_idx >= 0 else 0)
+        self.combo_agent_model.setCurrentText(agent_cfg.get("model", "gemini-4-hydrogen-low"))
+        e_idx = self.combo_agent_effort.findText(agent_cfg.get("effort", "low"))
+        self.combo_agent_effort.setCurrentIndex(e_idx if e_idx >= 0 else 0)
+        self._refresh_agent_detection()
+
     def _save_settings(self):
         self._preview_timer.stop()
         location = self.txt_weather_city.selection()
@@ -1775,14 +1949,23 @@ class SettingsWindow(QWidget):
             "hardware_hud": {
                 "monitor_gpu": self.chk_monitor_gpu.isChecked(),
                 "monitor_battery": self.chk_monitor_bat.isChecked(),
-            }
+            },
+            "setup_completed": True,
+            "agent": {
+                "backend": self.combo_agent_backend.currentData() or "agy",
+                "model": self.combo_agent_model.currentText().strip() or "gemini-4-hydrogen-low",
+                "effort": self.combo_agent_effort.currentText().strip() or "low",
+            },
         }
 
         # Preserve settings that this window does not edit.
         merged_config = dict(self.config)
         for section, values in new_config.items():
-            previous = merged_config.get(section, {})
-            merged_config[section] = {**(previous if isinstance(previous, dict) else {}), **values}
+            if isinstance(values, dict):
+                previous = merged_config.get(section, {})
+                merged_config[section] = {**(previous if isinstance(previous, dict) else {}), **values}
+            else:
+                merged_config[section] = values
         new_config = merged_config
         new_config["media"].pop("spotify_sp_dc", None)
         cfg_path = data_path("config.json")

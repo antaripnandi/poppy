@@ -10,7 +10,7 @@ import subprocess
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QUrl
+from PySide6.QtCore import QPoint, QTimer, Qt, QUrl
 from PySide6.QtGui import QIcon, QAction, QPixmap, QPainter, QColor, QDesktopServices
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QMessageBox, QToolTip
 
@@ -169,6 +169,8 @@ def main():
     notch.show()
     if app.platformName() == "windows":
         notch.start_system_level_controls()
+    if config.get("setup_completed") is False:
+        QTimer.singleShot(250, lambda: notch.open_settings("Voice typing", first_run=True))
     def activate_notch():
         notch._hidden_for_fullscreen = False
         notch.show()
@@ -197,6 +199,7 @@ def main():
     act_settings = QAction("Settings", tray_menu)
     act_settings.triggered.connect(notch.open_settings)
     tray_menu.addAction(act_settings)
+    tray_menu.addAction("Setup Wizard", lambda: notch.open_settings("Voice typing", first_run=True))
     tray_menu.addAction("Voice typing settings", lambda: notch.open_settings("Voice typing"))
     copy_dictation = tray_menu.addAction("Copy last dictation", notch.dictation.copy_last)
     copy_dictation.setVisible(False)

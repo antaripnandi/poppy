@@ -753,3 +753,116 @@ def test_repeated_live_errors_present_bubble_feedback():
     assert shown[-1] == "That kept failing — try rephrasing or saying it again"
     assert timer_starts[-1] == (5500,)
     assert len(sent) == 3
+
+
+def test_detect_agent_cli_finds_agy_fallback_and_runs_hydrogen_low(monkeypatch, tmp_path):
+    from poppy.core import live_desktop
+
+    fake_home = tmp_path / "home"
+    agy_bin = fake_home / ".gemini" / "bin"
+    agy_bin.mkdir(parents=True)
+    fake_agy = agy_bin / "agy.exe"
+    fake_agy.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(live_desktop.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(live_desktop.Path, "home", staticmethod(lambda: fake_home))
+    assert live_desktop.detect_agent_cli("agy") == ("Antigravity CLI", str(fake_agy))
+
+    captured = {}
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd, **_kwargs):
+            captured["cmd"] = cmd
+
+        def poll(self):
+            return 0
+
+        def communicate(self, timeout=2):
+            return "ok", ""
+
+    monkeypatch.setattr(live_desktop.subprocess, "Popen", FakeProc)
+    res = live_desktop.run_agent_task(
+        "check files", Event(), backend="agy", model="gemini-4-hydrogen-low", effort="low",
+    )
+    assert captured["cmd"] == [
+        str(fake_agy), "-p", "check files", "--model", "gemini-4-hydrogen-low", "--effort", "low", "--mode", "auto",
+    ]
+    assert res == {
+        "verified": True, "cli": "Antigravity CLI",
+        "model": "gemini-4-hydrogen-low", "effort": "low", "output": "ok",
+    }
+
+
+def test_switch_agent_model_validation_and_oral_dispatch(audit_app):
+    from poppy.core.live_tools import arguments, local_permission
+    from poppy.ui.live_assistant import Call, LiveAssistant, _normalize_agent_model
+
+    assert arguments("switch_agent_model", {}, tavily=False) is None
+    assert arguments("switch_agent_model", {"backend": "agy", "model": "hydrogen low", "effort": "low"}, tavily=False) == {
+        "backend": "agy", "model": "hydrogen low", "effort": "low",
+    }
+    assert local_permission("switch_agent_model", {"model": "hydrogen low"}, "switch to hydrogen low",
+                            prior_urls={}, prior_file=None) is True
+    assert _normalize_agent_model("hydrogen low") == "gemini-4-hydrogen-low"
+
+    results = []
+    notch = SimpleNamespace(config={})
+    dummy = SimpleNamespace(
+        _active=True,
+        _notch=notch,
+        _agent_backend="agy",
+        _agent_model="gemini-4-hydrogen-low",
+        _agent_effort="low",
+        _app_control=True,
+        _bubble=None,
+        _result=lambda call, payload: results.append(payload),
+    )
+    call = Call("c1", "switch_agent_model", {"backend": "agy", "model": "hydrogen low", "effort": "medium"}, Event(), 0.0)
+    LiveAssistant._dispatch(dummy, call)
+    assert notch.config["agent"] == {"backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "medium"}
+    assert results[-1] == {
+        "verified": True, "backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "medium",
+    }
+
+
+def test_settings_window_first_run_wizard_and_agent_config(audit_app):
+    from poppy.ui.settings_window import SettingsWindow
+
+    win = SettingsWindow(
+        config={"setup_completed": False, "agent": {"backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "low"}},
+        first_run=True,
+    )
+    win.show()
+    try:
+        assert win.setup_banner.isVisible()
+        assert win.btn_setup_back.isVisible()
+        assert win.btn_setup_next.isVisible()
+        assert win.btn_done.text() == "Finish Setup"
+        assert win.nav_list.currentItem().text() == "Voice typing"
+        assert win.lbl_setup_step.text() == "Step 1 of 12 · Voice typing"
+
+        win.btn_setup_next.click()
+        assert win.lbl_setup_step.text() == "Step 2 of 12 · Appearance"
+        win.btn_setup_back.click()
+        assert win.lbl_setup_step.text() == "Step 1 of 12 · Voice typing"
+
+        win.combo_agent_model.setCurrentText("gemini-4-hydrogen-medium")
+        win.combo_agent_effort.setCurrentText("medium")
+        assert win._save_settings() is True
+        assert win.config["setup_completed"] is True
+        assert win.config["agent"] == {
+            "backend": "agy", "model": "gemini-4-hydrogen-medium", "effort": "medium",
+        }
+    finally:
+        win.close()
+
+    normal = SettingsWindow(config=win.config, first_run=False)
+    normal.show()
+    try:
+        assert not normal.setup_banner.isVisible()
+        assert not normal.btn_setup_next.isVisible()
+        assert normal.btn_done.text() == "Done"
+    finally:
+        normal.close()

@@ -373,35 +373,71 @@ def send_safe_shortcut(window, keys, cancel):
     return {"requested": True, "shortcut": keys} if sent == len(inputs) else {"error": "input_blocked"}
 
 
+_DEFAULT_AGENT_BACKEND = "agy"
+_DEFAULT_AGENT_MODEL = "gemini-4-hydrogen-low"
+_DEFAULT_AGENT_EFFORT = "low"
 _AGENT_CLIS = (
-    ("Antigravity CLI", ("agy", "agy.exe", "agy.cmd")),
-    ("Gemini CLI", ("gemini.cmd", "gemini.exe", "gemini")),
-    ("Claude Code", ("claude.cmd", "claude.exe", "claude")),
+    ("agy", "Antigravity CLI", ("agy", "agy.exe", "agy.cmd")),
+    ("gemini", "Gemini CLI", ("gemini.cmd", "gemini.exe", "gemini")),
+    ("claude", "Claude Code", ("claude.cmd", "claude.exe", "claude")),
 )
 
 
-def detect_agent_cli():
-    for label, candidates in _AGENT_CLIS:
-        for name in candidates:
-            path = shutil.which(name)
-            if path:
-                return label, path
+def _resolve_agent_cli(key, candidates):
+    for name in candidates:
+        path = shutil.which(name)
+        if path:
+            return path
+        if key == "agy":
+            fallback = Path.home() / ".gemini" / "bin" / name
+            if fallback.is_file():
+                return str(fallback)
     return None
 
 
-def run_agent_task(task, cancel, *, cwd=None):
+def available_agent_clis():
+    found = []
+    for key, label, candidates in _AGENT_CLIS:
+        path = _resolve_agent_cli(key, candidates)
+        if path:
+            found.append((key, label, path))
+    return found
+
+
+def detect_agent_cli(preferred="auto"):
+    pref = (preferred or "auto").strip().casefold()
+    ordered = sorted(_AGENT_CLIS, key=lambda item: 0 if item[0] == pref else 1) if pref in {"agy", "gemini", "claude"} else _AGENT_CLIS
+    for key, label, candidates in ordered:
+        path = _resolve_agent_cli(key, candidates)
+        if path:
+            return label, path
+    return None
+
+
+def run_agent_task(task, cancel, *, cwd=None, backend=_DEFAULT_AGENT_BACKEND, model=_DEFAULT_AGENT_MODEL,
+                   effort=_DEFAULT_AGENT_EFFORT):
     """Run one user-confirmed open-ended task via an installed local agent CLI."""
-    cli = detect_agent_cli()
+    cli = detect_agent_cli(backend)
     if cli is None:
         return {"error": "agent_cli_unavailable"}
     label, exe = cli
+    active_model = (model or _DEFAULT_AGENT_MODEL).strip()
+    active_effort = (effort or _DEFAULT_AGENT_EFFORT).strip().casefold()
     if cancel.is_set():
         return {"error": "cancelled"}
+    if label == "Antigravity CLI":
+        cmd = [exe, "-p", task, "--model", active_model, "--effort", active_effort, "--mode", "auto"]
+    elif label == "Gemini CLI":
+        cmd = [exe, "-p", task] + (["-m", active_model] if active_model.startswith("gemini") else [])
+    elif label == "Claude Code":
+        cmd = [exe, "-p", task] + (["--model", active_model] if active_model.startswith("claude") else [])
+    else:
+        cmd = [exe, "-p", task]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     proc = None
     try:
         proc = subprocess.Popen(
-            [exe, "-p", task], cwd=cwd or str(Path.home()),
+            cmd, cwd=cwd or str(Path.home()),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", creationflags=flags,
         )
@@ -417,8 +453,9 @@ def run_agent_task(task, cancel, *, cwd=None):
         stdout, stderr = proc.communicate(timeout=2)
         text = (stdout or stderr or "").strip()
         if proc.returncode != 0:
-            return {"error": "agent_task_failed", "cli": label, "output": text[:1500]}
-        return {"verified": True, "cli": label, "output": text[:3500] or "Done."}
+            return {"error": "agent_task_failed", "cli": label, "model": active_model, "output": text[:1500]}
+        return {"verified": True, "cli": label, "model": active_model, "effort": active_effort,
+                "output": text[:3500] or "Done."}
     except OSError:
         return {"error": "agent_cli_unavailable"}
     finally:

@@ -2210,7 +2210,7 @@ class DynamicNotchWindow(QWidget):
         self._floating_notes.append(img_note)
         img_note.closed.connect(lambda n: self._floating_notes.remove(n) if n in self._floating_notes else None)
 
-    def open_settings(self, page_name: str = None):
+    def open_settings(self, page_name: str = None, *, first_run: bool = False):
         """Open the dedicated Poppy Settings application window."""
         # Immediately collapse the notch drawer to sleek pill mode so Settings is completely unobscured
         self._transition_to(NotchState.COLLAPSED, animate=False)
@@ -2218,11 +2218,14 @@ class DynamicNotchWindow(QWidget):
 
         if self._settings_window is None:
             self._settings_window = SettingsWindow(config=self.config, spotify=self.spotify_playback,
-                                                   dictation_status=lambda: self.dictation.shortcut_status)
+                                                   dictation_status=lambda: self.dictation.shortcut_status,
+                                                   first_run=first_run)
             self._settings_window.settings_saved.connect(self._on_settings_saved)
             self._settings_window.appearance_live_updated.connect(self._apply_live_appearance)
             self._settings_window.screentime_reset_requested.connect(self.screentime.reset_today)
             self._settings_window.update_check_requested.connect(self.update_check_requested)
+        else:
+            self._settings_window.set_first_run(first_run)
 
         # Keep the dialog and Done button inside the usable monitor area.
         screen = self._get_current_screen_geometry()

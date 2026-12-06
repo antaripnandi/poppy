@@ -81,6 +81,11 @@ TOOLS = {
                                "the local AI CLI when no direct Poppy tool covers the request. Requires confirmation.",
                                (("task", 600),)),
     "confirm_agent_task": Tool("Execute the prepared local agent CLI task after a separate spoken affirmative."),
+    "switch_agent_model": Tool(
+        "Switch Poppy's local CLI agent backend, model, or reasoning effort when asked orally "
+        "(e.g. 'switch to hydrogen low', 'use agy', 'switch to claude', 'set effort to medium').",
+        (("backend?", 16), ("model?", 40), ("effort?", 10)),
+    ),
     "save_recipe": Tool("Save the most recent multi-step desktop workflow under a short name for quick replay.",
                         (("name", 60),)),
     "run_recipe": Tool("Replay a previously saved multi-step desktop workflow by name.", (("name", 60),)),
@@ -124,7 +129,9 @@ _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
                 ("media_playback", "operation"): ["status", "play", "pause", "next", "previous"],
                 ("move_pointer", "direction"): ["left", "right", "up", "down", "center", *POINTER_CORNERS],
                 ("pin_avatar", "corner"): ["top-left", "top-right", "bottom-left", "bottom-right", "follow"],
-                ("scroll_window", "direction"): ["up", "down", "same"]}
+                ("scroll_window", "direction"): ["up", "down", "same"],
+                ("switch_agent_model", "backend"): ["auto", "agy", "gemini", "claude"],
+                ("switch_agent_model", "effort"): ["low", "medium", "high"]}
 APP_CONTROL = frozenset({"act_in_app", "click_visual", "press_shortcut", "confirm_click", "press_enter", "tab_action"})
 CONFIRM_TOOLS = frozenset({"confirm_click", "confirm_recycle", "confirm_agent_task"})
 PLAN_MAX_STEPS = 8
@@ -179,6 +186,8 @@ def arguments(name, supplied, tavily):
             if type(val) in (int, float) and val == val and abs(val) <= 1e6:
                 coerced[axis] = str(round(val))
         supplied = coerced
+    if name == "switch_agent_model" and not supplied:
+        return None
     allowed = {field.rstrip("?"): limit for field, limit in TOOLS[name].fields}
     if (set(supplied) - set(allowed)
             or any(field not in supplied for field, _ in TOOLS[name].fields if not field.endswith("?"))
@@ -449,6 +458,9 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
         return bool(words(args.get("task", "")))
     if name == "confirm_agent_task":
         return words(speech) in {"confirm agent task", "confirm run"}
+    if name == "switch_agent_model":
+        return said(("switch", "change", "use", "set", "hydrogen", "carbon", "neon",
+                     "agy", "antigravity", "gemini", "claude", "effort", "low", "medium", "high"))
     if name == "save_recipe":
         return said(("save", "remember", "keep", "store")) and said(("workflow", "recipe", "steps", "routine", "macro"))
     if name == "run_recipe":

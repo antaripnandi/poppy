@@ -152,5 +152,11 @@
   "hardware_hud": {
     "monitor_gpu": true,
     "monitor_battery": true
+  },
+  "setup_completed": false,
+  "agent": {
+    "backend": "agy",
+    "model": "gemini-4-hydrogen-low",
+    "effort": "low"
   }
 }

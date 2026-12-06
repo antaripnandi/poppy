@@ -57,8 +57,32 @@ _PLAN_OFFLINE_CHECKS = _PLAN_OBSERVATIONS | {
     "open_app", "switch_window", "tab_action", "switch_browser_tab", "open_page",
     "act_in_app", "click_visual", "press_shortcut", "insert_text", "scroll_window",
     "system_volume", "system_brightness", "media_playback", "focus_timer", "sticky_note", "pin_avatar",
-    "save_recipe", "run_recipe",
+    "save_recipe", "run_recipe", "switch_agent_model",
 }
+
+
+def _normalize_agent_model(text: str) -> str:
+    key = " ".join((text or "").strip().casefold().replace("-", " ").split())
+    aliases = {
+        "hydrogen": "gemini-4-hydrogen-low",
+        "hydrogen low": "gemini-4-hydrogen-low",
+        "hydrogen medium": "gemini-4-hydrogen-medium",
+        "hydrogen high": "gemini-4-hydrogen-high",
+        "carbon": "gemini-4-carbon-low",
+        "carbon low": "gemini-4-carbon-low",
+        "carbon medium": "gemini-4-carbon-medium",
+        "carbon high": "gemini-4-carbon-high",
+        "neon": "gemini-4-neon-low",
+        "neon low": "gemini-4-neon-low",
+        "neon medium": "gemini-4-neon-medium",
+        "neon high": "gemini-4-neon-high",
+        "claude": "claude-sonnet-5-5-low",
+        "sonnet": "claude-sonnet-5-5-low",
+        "sonnet low": "claude-sonnet-5-5-low",
+        "opus": "claude-opus-5-5-low",
+        "opus low": "claude-opus-5-5-low",
+    }
+    return aliases.get(key, (text or "").strip())
 _MAX_DESKTOP_ROUNDS = 10
 _MAX_PLAN_ACTIONS = 24
 _RECENT_CALLS = 256
@@ -389,6 +413,9 @@ class LiveAssistant(QObject):
         self._enter_until = 0.0
         self._draft_utterance_at = None
         self._app_control = False
+        self._agent_backend = "agy"
+        self._agent_model = "gemini-4-hydrogen-low"
+        self._agent_effort = "low"
         self._last_scroll = None
         self._muted = False
         self._voice_open = False
@@ -463,6 +490,12 @@ class LiveAssistant(QObject):
         self._enter_until = 0.0
         self._draft_utterance_at = None
         self._app_control = bool(config.get("live_app_control", True))
+        notch_cfg = getattr(self._notch, "config", None)
+        agent_cfg = notch_cfg.get("agent", {}) if isinstance(notch_cfg, dict) else {}
+        if isinstance(agent_cfg, dict):
+            self._agent_backend = str(agent_cfg.get("backend") or "agy")
+            self._agent_model = str(agent_cfg.get("model") or "gemini-4-hydrogen-low")
+            self._agent_effort = str(agent_cfg.get("effort") or "low")
         self._last_scroll = None
         self._window = self._edit = self._file = None
         self._named_destination = False
@@ -1259,17 +1292,44 @@ class LiveAssistant(QObject):
         if name == "run_recipe":
             self._result(call, {"error": "recipe_not_found"})
             return
+        if name == "switch_agent_model":
+            backend = args.get("backend") or self._agent_backend
+            model = _normalize_agent_model(args["model"]) if args.get("model") else self._agent_model
+            effort = args.get("effort") or self._agent_effort
+            self._agent_backend, self._agent_model, self._agent_effort = backend, model, effort
+            notch_cfg = getattr(self._notch, "config", None)
+            if isinstance(notch_cfg, dict):
+                agent_cfg = notch_cfg.setdefault("agent", {})
+                if isinstance(agent_cfg, dict):
+                    agent_cfg.update(backend=backend, model=model, effort=effort)
+                try:
+                    write_json(data_path("config.json"), notch_cfg)
+                except OSError:
+                    pass
+            if self._bubble is not None:
+                self._feedback = f"Agent: {backend} · {model} ({effort})"
+                self._feedback_timer.start(3600)
+                self._bubble.show_status(self._feedback)
+            self._result(call, {"verified": True, "backend": backend, "model": model, "effort": effort})
+            return
         if name == "prepare_agent_task":
             self._pending_agent = self._pending_recycle = self._pending_click = self._pending_enter = None
-            cli = desktop.detect_agent_cli()
+            try:
+                cli = desktop.detect_agent_cli(self._agent_backend)
+            except TypeError:
+                cli = desktop.detect_agent_cli()
             if cli is None:
                 self._result(call, {"error": "agent_cli_unavailable"})
                 return
             self._confirmation_at = time.monotonic()
-            self._pending_agent = ((args["task"], cli[0]), time.monotonic() + 35)
+            self._pending_agent = (
+                (args["task"], self._agent_backend, self._agent_model, self._agent_effort),
+                time.monotonic() + 35,
+            )
             self._status(f"Confirm {cli[0]} task")
             self._result(call, {
-                "confirmation_required": True, "cli": cli[0], "task": args["task"],
+                "confirmation_required": True, "cli": cli[0], "model": self._agent_model,
+                "effort": self._agent_effort, "task": args["task"],
                 "warning": "This runs an external AI CLI on your machine. Say confirm to proceed.",
             })
             return
@@ -1279,7 +1339,7 @@ class LiveAssistant(QObject):
             if pending is None or time.monotonic() >= pending[1]:
                 self._result(call, {"error": "no_pending_agent_task"})
                 return
-            agent_task = pending[0][0]
+            agent_task = pending[0]
         if name in {"insert_text", "revise_text", "undo_edit", "open_app", "switch_window", "tab_action",
                     "act_in_app", "click_visual", "press_shortcut", "confirm_click", "prepare_recycle"}:
             self._pending_enter = None
@@ -1504,6 +1564,12 @@ class LiveAssistant(QObject):
                 click_target[0], click_target[1], cancel, approved=click_target,
                 **({"pointer": "click"} if len(click_target) == 5 else {}))
         if name == "confirm_agent_task":
+            if isinstance(agent_task, tuple):
+                task, backend, model, effort = agent_task
+                try:
+                    return desktop.run_agent_task(task, cancel, backend=backend, model=model, effort=effort), None
+                except TypeError:
+                    return desktop.run_agent_task(task, cancel), None
             return desktop.run_agent_task(agent_task, cancel), None
         if name == "press_enter":
             return desktop.enter_after_edit(last_edit, cancel, confirmed=args["operation"] == "confirm")
