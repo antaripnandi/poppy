@@ -26,7 +26,7 @@ def _windows_com_interface(class_id, interface_id):
     from poppy.core.system_controls import GUID
     ole32 = ctypes.WinDLL("ole32")
     ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-    ole32.CoInitializeEx.restype = ctypes.HRESULT
+    ole32.CoInitializeEx.restype = ctypes.c_long
     result = ole32.CoInitializeEx(None, 2)
     if result < 0 and result != -2147417850:  # RPC_E_CHANGED_MODE: COM is already initialized.
         raise OSError(f"Windows COM could not start ({result:#x})")
@@ -37,7 +37,7 @@ def _windows_com_interface(class_id, interface_id):
         iid = GUID.from_buffer_copy(uuid.UUID(interface_id).bytes_le)
         ole32.CoCreateInstance.argtypes = [ctypes.POINTER(GUID), ctypes.c_void_p, wintypes.DWORD,
                                           ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
-        ole32.CoCreateInstance.restype = ctypes.HRESULT
+        ole32.CoCreateInstance.restype = ctypes.c_long
         hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(pointer))
         if hr < 0 or not pointer.value:
             raise OSError(f"Windows interface is unavailable ({hr:#x})")

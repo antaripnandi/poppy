@@ -420,6 +420,7 @@ class LiveAssistant(QObject):
 
     def _reset_plan_turn(self):
         self._plan_rounds = 0
+        self._plan_review_retries = 0
         self._plan_follow_up = False
         self._continuation_window = None
         self._inspected_controls = None
@@ -1125,6 +1126,14 @@ class LiveAssistant(QObject):
                 if clean_steps:
                     self._last_verified_steps = clean_steps
             if error:
+                if (
+                    error in {"plan_review_unavailable", "plan_review_rate_limited", "plan_review_timed_out"}
+                    and not plan.receipts
+                    and self._plan_review_retries < 1
+                ):
+                    self._plan_review_retries += 1
+                    self._plan_rounds = max(0, self._plan_rounds - 1)
+                    self._turn_steps = max(0, self._turn_steps - len(plan.steps))
                 result.update(error=error, do_not_retry=True)
                 if plan.receipts and plan.receipts[-1].get("error") == error:
                     result["failed_tool"] = plan.receipts[-1]["tool"]

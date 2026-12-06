@@ -628,3 +628,80 @@ def test_media_control_playback_matches_any_active_session_by_source():
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)
         loop.close()
+
+
+def test_windows_com_interface_handles_rpc_e_changed_mode(monkeypatch):
+    from ctypes import wintypes
+    from poppy.core import system_features
+
+    uninit_calls = []
+    released = []
+    ReleaseFn = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)
+    release_cb = ReleaseFn(lambda _this: released.append(True) or 0)
+    vtable = (ctypes.c_void_p * 3)(0, 0, ctypes.cast(release_cb, ctypes.c_void_p))
+    lpvtbl = ctypes.c_void_p(ctypes.addressof(vtable))
+
+    class FakeFn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    co_init = FakeFn(lambda *_args: -2147417850)
+
+    def co_create_impl(_clsid, _outer, _ctx, _iid, out_ptr):
+        out_ptr._obj.value = ctypes.addressof(lpvtbl)
+        return 0
+
+    co_create = FakeFn(co_create_impl)
+    fake_ole32 = SimpleNamespace(
+        CoInitializeEx=co_init,
+        CoCreateInstance=co_create,
+        CoUninitialize=lambda: uninit_calls.append(True),
+    )
+    monkeypatch.setattr(system_features.ctypes, "WinDLL", lambda name: fake_ole32 if name == "ole32" else None)
+
+    with system_features._windows_com_interface("e22ad333-b25f-460c-83d0-0581107395c9",
+                                                "34723aff-0c9d-49d0-9896-7ab52df8cd8a") as (ptr, table):
+        assert ptr.value == ctypes.addressof(lpvtbl)
+        assert table[2] == vtable[2]
+
+    assert co_init.restype is ctypes.c_long
+    assert co_create.restype is ctypes.c_long
+    assert released == [True]
+    assert not uninit_calls
+
+
+def test_finish_plan_rolls_back_once_on_transient_plan_review_error():
+    from collections import deque
+    from poppy.ui.live_assistant import LiveAssistant, SpokenPlan
+
+    sent = []
+    dummy = SimpleNamespace(
+        _plan=None,
+        _plan_review=SimpleNamespace(cancel=lambda: None),
+        _plan_rounds=1,
+        _plan_review_retries=0,
+        _turn_steps=2,
+        _last_verified_steps=[],
+        _result=lambda call, payload: sent.append((call, payload)),
+    )
+    steps = [{"tool": "open_app", "args": {"app": "Spotify"}}, {"tool": "read_window", "args": {"detail": "controls"}}]
+    dummy._plan = SpokenPlan(SimpleNamespace(cancelled=Event()), "open spotify", deque(steps))
+
+    LiveAssistant._finish_plan(dummy, "plan_review_unavailable")
+    assert dummy._plan_rounds == 0
+    assert dummy._turn_steps == 0
+    assert dummy._plan_review_retries == 1
+    assert sent[-1][1]["error"] == "plan_review_unavailable"
+
+    dummy._plan_rounds = 1
+    dummy._turn_steps = 2
+    dummy._plan = SpokenPlan(SimpleNamespace(cancelled=Event()), "open spotify", deque(steps))
+    LiveAssistant._finish_plan(dummy, "plan_review_unavailable")
+    assert dummy._plan_rounds == 1
+    assert dummy._turn_steps == 2
+    assert dummy._plan_review_retries == 1

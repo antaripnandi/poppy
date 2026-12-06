@@ -1,11 +1,15 @@
 """Review one spoken task before executing it in the Live tool controller."""
 
 import json
+import logging
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from poppy.core.dictation_api import _provider_request, _result
+
+
+_LOG = logging.getLogger(__name__)
 
 
 _URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
@@ -114,4 +118,5 @@ class LivePlanReview(QObject):
                     return
             except (TypeError, ValueError):
                 pass
+        _LOG.warning("Plan review failed (http=%s, err=%s)", status, reply.error())
         self.finished.emit(None, "plan_review_rate_limited" if status == 429 else "plan_review_unavailable")
