@@ -866,3 +866,60 @@ def test_settings_window_first_run_wizard_and_agent_config(audit_app):
         assert normal.btn_done.text() == "Done"
     finally:
         normal.close()
+
+
+def test_switch_window_matches_process_name_when_title_is_song(monkeypatch):
+    from poppy.core import live_desktop
+
+    monkeypatch.setattr(
+        live_desktop, "current_desktop_windows",
+        lambda: [(101, "Blinding Lights - The Weeknd"), (102, "Inbox - Gmail")],
+    )
+    monkeypatch.setattr(
+        live_desktop.win32process, "GetWindowThreadProcessId",
+        lambda hwnd: (1, 9001 if hwnd == 101 else 9002),
+    )
+    monkeypatch.setattr(
+        live_desktop.psutil, "Process",
+        lambda pid: SimpleNamespace(name=lambda: "Spotify.exe" if pid == 9001 else "chrome.exe"),
+    )
+    activated = []
+    monkeypatch.setattr(live_desktop, "_activate", lambda win: activated.append(win) or True)
+
+    res, win = live_desktop.switch_window("Spotify", Event())
+    assert res == {"verified": True, "title": "Blinding Lights - The Weeknd"}
+    assert win == (101, 9001)
+    assert activated == [(101, 9001)]
+
+
+def test_finish_plan_allows_one_recovery_on_window_not_found():
+    from collections import deque
+    from poppy.ui.live_assistant import LiveAssistant, SpokenPlan
+
+    sent = []
+    dummy = SimpleNamespace(
+        _plan=None,
+        _plan_review=SimpleNamespace(cancel=lambda: None),
+        _plan_rounds=1,
+        _plan_review_retries=0,
+        _plan_recovery_used=0,
+        _turn_steps=1,
+        _last_verified_steps=[],
+        _result=lambda call, payload: sent.append((call, payload)),
+    )
+    plan = SpokenPlan(SimpleNamespace(cancelled=Event()), "switch to spotify", deque())
+    plan.receipts.append({"tool": "switch_window", "error": "window_not_found"})
+    dummy._plan = plan
+
+    LiveAssistant._finish_plan(dummy, "window_not_found")
+    assert dummy._plan_rounds == 0
+    assert dummy._plan_recovery_used == 1
+    assert sent[-1][1]["error"] == "window_not_found"
+
+    dummy._plan_rounds = 1
+    plan2 = SpokenPlan(SimpleNamespace(cancelled=Event()), "switch to spotify", deque())
+    plan2.receipts.append({"tool": "switch_window", "error": "window_not_found"})
+    dummy._plan = plan2
+    LiveAssistant._finish_plan(dummy, "window_not_found")
+    assert dummy._plan_rounds == 1
+    assert dummy._plan_recovery_used == 1

@@ -45,6 +45,8 @@ _INSTRUCTION = (
     "Opening a named app may establish a target for subsequent steps. Ask a short spoken question if the target "
     "is still ambiguous. Act on verified observations and never claim that a request was completed without evidence. "
     "If a plan stops or returns do_not_retry, explain the actual failure and report any completed steps. "
+    "If any tool returns do_not_retry or one_plan_per_request, stop calling tools immediately for this turn "
+    "and speak a brief reply to the user. "
     "For plan_does_not_match_request or voice_request_did_not_match_tool, ask one short question about the "
     "action or target you could not verify. If the user asked for instructions, answer their question. "
     "Never read diagnostic codes aloud. "

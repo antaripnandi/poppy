@@ -451,6 +451,7 @@ class LiveAssistant(QObject):
     def _reset_plan_turn(self):
         self._plan_rounds = 0
         self._plan_review_retries = 0
+        self._plan_recovery_used = 0
         self._turn_errors = 0
         self._plan_follow_up = False
         self._continuation_window = None
@@ -921,7 +922,10 @@ class LiveAssistant(QObject):
                                or call.name == "press_enter" and call.args["operation"] == "confirm")
             if (self._plan_rounds or plan_waiting) and call.name != "end_session" and not is_confirmation:
                 self._waiting.pop(identifier)
-                self._result(call, {"error": "one_plan_per_request", "do_not_retry": True})
+                self._result(call, {
+                    "error": "one_plan_per_request", "do_not_retry": True,
+                    "instruction": "Stop calling tools for this turn and speak a brief reply to the user now.",
+                })
                 continue
             if len(self._jobs) >= 3 or foreground_busy and not TOOLS[call.name].background:
                 if now >= call.deadline:
@@ -1000,7 +1004,10 @@ class LiveAssistant(QObject):
             return
         self._waiting.pop(call.id, None)
         if not may_plan or self._performed:
-            self._result(call, {"error": "one_plan_per_request", "do_not_retry": True})
+            self._result(call, {
+                "error": "one_plan_per_request", "do_not_retry": True,
+                "instruction": "Stop calling tools for this turn and speak a brief reply to the user now.",
+            })
             return
         if self._muted or self._voice_open or not self._speech or now - self._action_at >= 35:
             self._result(call, {"error": "voice_request_not_heard", "do_not_retry": True})
@@ -1183,6 +1190,15 @@ class LiveAssistant(QObject):
                     and self._plan_review_retries < 1
                 ):
                     self._plan_review_retries += 1
+                    self._plan_rounds = max(0, self._plan_rounds - 1)
+                    self._turn_steps = max(0, self._turn_steps - len(plan.steps))
+                elif (
+                    error in {"window_not_found", "browser_tabs_unavailable", "control_lookup_limited",
+                              "control_not_found", "ambiguous_window"}
+                    and self._plan_recovery_used < 1
+                    and not any(step.get("verified") or step.get("requested") or step.get("typed") for step in plan.receipts)
+                ):
+                    self._plan_recovery_used += 1
                     self._plan_rounds = max(0, self._plan_rounds - 1)
                     self._turn_steps = max(0, self._turn_steps - len(plan.steps))
                 result.update(error=error, do_not_retry=True)

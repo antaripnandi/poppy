@@ -197,11 +197,21 @@ def open_registered_app(name, cancel):
 
 
 def switch_window(title, cancel):
-    key = words(title)
+    key = _APP_ALIASES.get(words(title), words(title))
     windows = current_desktop_windows()
     matches = [(hwnd, label) for hwnd, label in windows if words(label) == key]
     if not matches:
         matches = [(hwnd, label) for hwnd, label in windows if mentioned(key, label)]
+    if not matches and key:
+        exes = {stem + ".exe" for stem in _APP_EXES.get(key, {key})}
+        for hwnd, label in windows:
+            try:
+                pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+                proc_name = psutil.Process(pid).name().casefold()
+            except Exception:
+                continue
+            if proc_name != "applicationframehost.exe" and proc_name in exes:
+                matches.append((hwnd, label))
     if len(matches) != 1:
         return ({"error": "ambiguous_window", "windows": [label[:120] for _, label in matches[:5]]}
                 if matches else {"error": "window_not_found"}), None
