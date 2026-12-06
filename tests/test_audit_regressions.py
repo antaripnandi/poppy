@@ -705,3 +705,51 @@ def test_finish_plan_rolls_back_once_on_transient_plan_review_error():
     assert dummy._plan_rounds == 1
     assert dummy._turn_steps == 2
     assert dummy._plan_review_retries == 1
+
+
+def test_click_visual_accepts_numeric_coordinates_and_rejects_booleans():
+    from poppy.core.live_tools import arguments
+
+    assert arguments("click_visual", {"x": 500, "y": 300.4, "description": "Play button"}, tavily=False) == {
+        "x": "500", "y": "300", "description": "Play button",
+    }
+    assert arguments("click_visual", {"x": True, "y": 100, "description": "Play button"}, tavily=False) is None
+    assert arguments("click_visual", {"x": float("nan"), "y": 100, "description": "Play button"}, tavily=False) is None
+
+
+def test_repeated_live_errors_present_bubble_feedback():
+    from poppy.ui.live_assistant import LiveAssistant, _TOOL_FEEDBACK
+
+    for key in ("invalid_or_excess_tool_call", "continuation_scope_changed", "one_plan_per_request"):
+        assert _TOOL_FEEDBACK.get(key)
+
+    presented = []
+    shown = []
+    timer_starts = []
+    sent = []
+    bubble = SimpleNamespace(
+        isVisible=lambda: False,
+        present=lambda: presented.append(True),
+        show_status=lambda msg: shown.append(msg),
+    )
+    dummy = SimpleNamespace(
+        _active=True,
+        _plan=None,
+        _turn_errors=0,
+        _jobs={},
+        _display_status="Working",
+        _feedback="",
+        _feedback_timer=SimpleNamespace(start=lambda *args: timer_starts.append(args)),
+        _bubble=bubble,
+        _status=lambda _text: None,
+        send_response=SimpleNamespace(emit=lambda payload: sent.append(payload)),
+    )
+
+    for idx in range(3):
+        call = SimpleNamespace(id=f"c{idx}", name="plan_actions")
+        LiveAssistant._result(dummy, call, {"error": "invalid_or_excess_tool_call"})
+
+    assert len(presented) == 1
+    assert shown[-1] == "That kept failing — try rephrasing or saying it again"
+    assert timer_starts[-1] == (5500,)
+    assert len(sent) == 3

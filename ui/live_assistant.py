@@ -122,6 +122,9 @@ _TOOL_FEEDBACK = {
     "no_pending_agent_task": "No agent task waiting for confirmation",
     "recipe_not_found": "Saved workflow wasn’t found",
     "no_recent_workflow": "No recent multi-step workflow to save",
+    "invalid_or_excess_tool_call": "Couldn't run that action — try saying it again",
+    "continuation_scope_changed": "Action stopped because the task switched scope",
+    "one_plan_per_request": "I finished that turn — say your next step to continue",
 }
 
 
@@ -421,6 +424,7 @@ class LiveAssistant(QObject):
     def _reset_plan_turn(self):
         self._plan_rounds = 0
         self._plan_review_retries = 0
+        self._turn_errors = 0
         self._plan_follow_up = False
         self._continuation_window = None
         self._inspected_controls = None
@@ -842,6 +846,17 @@ class LiveAssistant(QObject):
                     else arguments(name, supplied, self._tavily))
             call = Call(identifier, name, args, Event(), time.monotonic() + (6 if name == "plan_actions" else 3))
             if args is None or len(self._waiting) + len(self._jobs) >= 6:
+                if args is None:
+                    if name == "plan_actions" and isinstance(supplied, dict) and isinstance(supplied.get("steps"), list):
+                        schema = [
+                            (step.get("tool"), sorted(step.get("args").keys()))
+                            if isinstance(step, dict) and isinstance(step.get("args"), dict)
+                            else type(step).__name__
+                            for step in supplied["steps"][:8]
+                        ]
+                    else:
+                        schema = sorted(supplied.keys()) if isinstance(supplied, dict) else type(supplied).__name__
+                    _LOG.info("Rejected tool schema %s: %s", name, schema)
                 self._result(call, {"error": "invalid_or_excess_tool_call", "do_not_retry": True})
             else:
                 self._waiting[identifier] = call
@@ -973,11 +988,14 @@ class LiveAssistant(QObject):
                 self._plan_follow_up = False
                 self._result(call, {"error": "continuation_window_changed", "do_not_retry": True})
                 return
+            allowed_continuation = {
+                "act_in_app", "click_visual", "press_shortcut", "insert_text", "press_enter",
+                "tab_action", "scroll_window", "media_playback", "open_app", "switch_window",
+                "read_window", "save_recipe", "run_recipe", "prepare_agent_task",
+            }
             for step in steps:
                 name, args = step["tool"], step["args"]
-                if not (name in {"act_in_app", "click_visual", "press_shortcut", "insert_text", "press_enter", "tab_action", "scroll_window"}
-                        or name == "read_window" and args["detail"] == "controls"
-                        or name == "look_at_screen" and args["target"] == "window"):
+                if not (name in allowed_continuation or name == "look_at_screen" and args["target"] == "window"):
                     self._plan_follow_up = False
                     self._result(call, {"error": "continuation_scope_changed", "do_not_retry": True})
                     return
@@ -1629,12 +1647,21 @@ class LiveAssistant(QObject):
                     delay = 250 if call.name == "act_in_app" and plan.steps and plan.steps[0]["tool"] == "read_window" else 0
                     QTimer.singleShot(delay, self, lambda: self._advance_plan(plan))
                 return
-            feedback = _TOOL_FEEDBACK.get(result.get("error"))
-            if result.get("error") == "tool_timed_out":
+            error = result.get("error")
+            feedback = _TOOL_FEEDBACK.get(error)
+            if error == "tool_timed_out":
                 feedback = _ACTION_TIMEOUTS.get(result.get("failed_tool", call.name), feedback)
+            if error:
+                self._turn_errors += 1
+                if self._turn_errors >= 3:
+                    feedback = "That kept failing — try rephrasing or saying it again"
+            else:
+                self._turn_errors = 0
             if feedback and self._bubble is not None:
                 self._feedback = feedback
-                self._feedback_timer.start()
+                self._feedback_timer.start(5500 if self._turn_errors >= 3 else 3600)
+                if self._turn_errors >= 3 and not self._bubble.isVisible():
+                    self._bubble.present()
                 self._bubble.show_status(feedback)
             if (self._display_status in {"Working", "Checking request", "Searching", "Adjusting brightness"}
                     and not self._plan and not any(not job.cancelled.is_set() for job in self._jobs.values())):

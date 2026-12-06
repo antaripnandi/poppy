@@ -172,6 +172,13 @@ def arguments(name, supplied, tavily):
     if name in {"system_volume", "system_brightness"} and type(supplied.get("level")) is int:
         level = supplied["level"]
         supplied = {**supplied, "level": f"{level:+d}" if supplied.get("operation") == "adjust" else str(level)}
+    if name == "click_visual":
+        coerced = dict(supplied)
+        for axis in ("x", "y"):
+            val = coerced.get(axis)
+            if type(val) in (int, float) and val == val and abs(val) <= 1e6:
+                coerced[axis] = str(round(val))
+        supplied = coerced
     allowed = {field.rstrip("?"): limit for field, limit in TOOLS[name].fields}
     if (set(supplied) - set(allowed)
             or any(field not in supplied for field, _ in TOOLS[name].fields if not field.endswith("?"))
