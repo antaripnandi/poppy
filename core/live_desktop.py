@@ -424,9 +424,34 @@ def detect_agent_cli(preferred="auto"):
     return None
 
 
+def _desktop_agent_prompt(task: str) -> str:
+    from poppy.core.agent_bridge import bridge_command
+
+    bridge = bridge_command()
+    return (
+        "You are Poppy, a Windows desktop voice assistant executing a live user request autonomously. "
+        "You have full shell access AND Poppy's desktop bridge commands:\n"
+        f"- {bridge} list-windows\n"
+        f"- {bridge} open-app <name>\n"
+        f"- {bridge} switch-window <name>\n"
+        f"- {bridge} read-controls\n"
+        f"- {bridge} click-control <label> [click|focus|pointer_click]\n"
+        f"- {bridge} click-point <x_0_to_1000> <y_0_to_1000> [left|double|right]\n"
+        f"- {bridge} type-text <text> [--enter]\n"
+        f"- {bridge} shortcut <keys>  (ctrl+k, ctrl+l, ctrl+f, enter, space, tab, escape, alt+left)\n"
+        f"- {bridge} media <play|pause|toggle|next|previous>\n"
+        f"- {bridge} screenshot\n"
+        "Complete every needed step in one pass before replying. "
+        "Example to search & play in Spotify: run open-app Spotify, shortcut ctrl+k, "
+        "type-text \"<song>\" --enter, or use screenshot + click-point if needed. "
+        "Reply in 1-2 short, natural spoken sentences with what actually happened.\n\n"
+        f"User request: {task}"
+    )
+
+
 def run_agent_task(task, cancel, *, cwd=None, backend=_DEFAULT_AGENT_BACKEND, model=_DEFAULT_AGENT_MODEL,
-                   effort=_DEFAULT_AGENT_EFFORT):
-    """Run one user-confirmed open-ended task via an installed local agent CLI."""
+                   effort=_DEFAULT_AGENT_EFFORT, desktop_prompt=False, continue_session=False):
+    """Run one user-confirmed or primary desktop/coding task via an installed local agent CLI."""
     cli = detect_agent_cli(backend)
     if cli is None:
         return {"error": "agent_cli_unavailable"}
@@ -435,42 +460,62 @@ def run_agent_task(task, cancel, *, cwd=None, backend=_DEFAULT_AGENT_BACKEND, mo
     active_effort = (effort or _DEFAULT_AGENT_EFFORT).strip().casefold()
     if cancel.is_set():
         return {"error": "cancelled"}
-    if label == "Antigravity CLI":
-        cmd = [exe, "-p", task, "--model", active_model, "--effort", active_effort, "--mode", "auto"]
-    elif label == "Gemini CLI":
-        cmd = [exe, "-p", task] + (["-m", active_model] if active_model.startswith("gemini") else [])
-    elif label == "Claude Code":
-        cmd = [exe, "-p", task] + (["--model", active_model] if active_model.startswith("claude") else [])
-    else:
-        cmd = [exe, "-p", task]
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    proc = None
+    prompt = _desktop_agent_prompt(task) if desktop_prompt else task
+
+    def _build_cmd(use_continue: bool):
+        if label == "Antigravity CLI":
+            cmd = [exe, "-p", prompt, "--model", active_model, "--effort", active_effort, "--mode", "auto"]
+            if use_continue:
+                cmd.append("--continue")
+            return cmd
+        if label == "Gemini CLI":
+            return [exe, "-p", prompt] + (["-m", active_model] if active_model.startswith("gemini") else [])
+        if label == "Claude Code":
+            cmd = [exe, "-p", prompt] + (["--model", active_model] if active_model.startswith("claude") else [])
+            if use_continue:
+                cmd.append("-c")
+            return cmd
+        return [exe, "-p", prompt]
+
+    def _invoke(use_continue: bool):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                _build_cmd(use_continue), cwd=cwd or str(Path.home()),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", creationflags=flags,
+            )
+            deadline = time.monotonic() + 90
+            while proc.poll() is None:
+                if cancel.is_set():
+                    proc.terminate()
+                    return None, "cancelled", ""
+                if time.monotonic() >= deadline:
+                    proc.terminate()
+                    return None, "agent_task_timed_out", ""
+                cancel.wait(0.25)
+            stdout, stderr = proc.communicate(timeout=2)
+            text = (stdout or stderr or "").strip()
+            return proc.returncode, "", text
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+
     try:
-        proc = subprocess.Popen(
-            cmd, cwd=cwd or str(Path.home()),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", creationflags=flags,
-        )
-        deadline = time.monotonic() + 90
-        while proc.poll() is None:
-            if cancel.is_set():
-                proc.terminate()
-                return {"error": "cancelled"}
-            if time.monotonic() >= deadline:
-                proc.terminate()
-                return {"error": "agent_task_timed_out"}
-            cancel.wait(0.25)
-        stdout, stderr = proc.communicate(timeout=2)
-        text = (stdout or stderr or "").strip()
-        if proc.returncode != 0:
+        rc, err, text = _invoke(continue_session and label in {"Antigravity CLI", "Claude Code"})
+        if err:
+            return {"error": err}
+        if rc != 0 and continue_session and label in {"Antigravity CLI", "Claude Code"}:
+            rc, err, text = _invoke(False)
+            if err:
+                return {"error": err}
+        if rc != 0:
             return {"error": "agent_task_failed", "cli": label, "model": active_model, "output": text[:1500]}
         return {"verified": True, "cli": label, "model": active_model, "effort": active_effort,
                 "output": text[:3500] or "Done."}
     except OSError:
         return {"error": "agent_cli_unavailable"}
-    finally:
-        if proc is not None and proc.poll() is None:
-            proc.kill()
 
 
 def _type_unicode_text(window, text):

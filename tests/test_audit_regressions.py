@@ -853,8 +853,11 @@ def test_settings_window_first_run_wizard_and_agent_config(audit_app):
         assert win._save_settings() is True
         assert win.config["setup_completed"] is True
         assert win.config["agent"] == {
-            "backend": "agy", "model": "gemini-4-hydrogen-medium", "effort": "medium",
+            "backend": "agy", "model": "gemini-4-hydrogen-medium", "effort": "medium", "primary": True,
         }
+        win.chk_agent_primary.setChecked(False, animate=False)
+        assert win._save_settings() is True
+        assert win.config["agent"]["primary"] is False
     finally:
         win.close()
 
@@ -923,3 +926,66 @@ def test_finish_plan_allows_one_recovery_on_window_not_found():
     LiveAssistant._finish_plan(dummy, "window_not_found")
     assert dummy._plan_rounds == 1
     assert dummy._plan_recovery_used == 1
+
+
+def test_agent_bridge_cli_tools_list_windows_and_media(monkeypatch, capsys):
+    from poppy.core import agent_bridge, system_features
+
+    monkeypatch.setattr(system_features, "current_desktop_windows", lambda: [(123, "Spotify")])
+    assert agent_bridge.run_cli_tool(["list-windows"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"windows": [{"hwnd": 123, "title": "Spotify"}]}
+
+    sent_vks = []
+    monkeypatch.setattr(agent_bridge, "_send_vk", lambda vk: sent_vks.append(vk) or True)
+    assert agent_bridge.run_cli_tool(["media", "play"]) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2 == {"verified": True, "operation": "play"}
+    assert sent_vks == [0xB3]
+
+
+def test_action_controller_routes_to_agent_primary_and_switches_orally(audit_app, monkeypatch):
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QWidget
+    from poppy.ui import actions as actions_mod
+
+    parent = QWidget()
+    parent.config = {
+        "agent": {"backend": "agy", "model": "gemini-4-hydrogen-low", "effort": "low", "primary": True},
+    }
+    parent._active_tab_names = ["Home", "Music"]
+    controller = actions_mod.ActionController(parent, lambda _: None)
+    monkeypatch.setattr(actions_mod, "detect_agent_cli", lambda _pref="auto": ("Antigravity CLI", "C:/bin/agy.exe"))
+    controller.configure({"protected_keys": "", "live_assistant": True})
+    assert controller._agent_primary_available() is True
+    assert controller._live_available() is False
+
+    seen = []
+    monkeypatch.setattr(
+        actions_mod, "run_agent_task",
+        lambda prompt, cancel, **kwargs: seen.append((prompt, kwargs)) or {
+            "verified": True, "cli": "Antigravity CLI", "output": "Playing Bluebird in Spotify.",
+        },
+    )
+    monkeypatch.setattr(actions_mod, "active_window_title", lambda _w: "")
+
+    controller.submit("Open Spotify and play Bluebird", spoken=False)
+    loop = QEventLoop()
+    QTimer.singleShot(80, loop, loop.quit)
+    loop.exec()
+    assert len(seen) == 1
+    assert "Open Spotify and play Bluebird" in seen[0][0]
+    assert seen[0][1]["desktop_prompt"] is True
+    assert seen[0][1]["model"] == "gemini-4-hydrogen-low"
+    assert controller._panel.status.text() == "Playing Bluebird in Spotify."
+
+    controller.submit("switch to hydrogen medium", spoken=False)
+    assert parent.config["agent"]["model"] == "gemini-4-hydrogen-medium"
+    assert parent.config["agent"]["effort"] == "medium"
+
+    controller.submit("switch to live mode", spoken=False)
+    assert parent.config["agent"]["primary"] is False
+    assert controller._agent_primary_available() is False
+
+    controller.close()
+    parent.close()

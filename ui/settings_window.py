@@ -1305,7 +1305,11 @@ class SettingsWindow(QWidget):
         agent_status_l.addWidget(self.lbl_agent_detected)
         agent_status_l.addWidget(self.btn_refresh_agent)
 
+        self.chk_agent_primary = ToggleSwitch(checked=True)
+        self.chk_agent_primary.setAccessibleName("Use local agent CLI as primary brain")
+
         card_agent = _create_setting_card([
+            SettingRow("Use as primary brain", "Route Ctrl+Alt+A voice and commands through the local AI CLI instead of Gemini Live", self.chk_agent_primary),
             SettingRow("Agent backend", "Preferred local CLI for multi-step desktop & coding tasks", self.combo_agent_backend),
             SettingRow("Default model", "Default model passed to the CLI (e.g. gemini-4-hydrogen-low)", self.combo_agent_model),
             SettingRow("Reasoning effort", "Lower effort saves quota and replies faster", self.combo_agent_effort),
@@ -1840,6 +1844,7 @@ class SettingsWindow(QWidget):
 
         # 10. Agent CLI
         agent_cfg = self.config.get("agent", {})
+        self.chk_agent_primary.setChecked(agent_cfg.get("primary", True), animate=False)
         backend = agent_cfg.get("backend", "agy")
         b_idx = self.combo_agent_backend.findData(backend)
         self.combo_agent_backend.setCurrentIndex(b_idx if b_idx >= 0 else 0)
@@ -1955,6 +1960,7 @@ class SettingsWindow(QWidget):
                 "backend": self.combo_agent_backend.currentData() or "agy",
                 "model": self.combo_agent_model.currentText().strip() or "gemini-4-hydrogen-low",
                 "effort": self.combo_agent_effort.currentText().strip() or "low",
+                "primary": self.chk_agent_primary.isChecked(),
             },
         }
 

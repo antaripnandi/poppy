@@ -2,7 +2,7 @@
 
 import time
 import os
-from threading import Thread
+from threading import Event, Thread
 from pywintypes import error as win_error
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -22,12 +22,13 @@ from poppy.core.desktop_actions import (
 from poppy.core.dictation_api import DictationApi, SPEECH_LANGUAGES, read_keys
 from poppy.core.dictation_live import GeminiLiveDictation
 from poppy.core.pomodoro import PomoState
-from poppy.core.storage import tavily_key
+from poppy.core.live_desktop import detect_agent_cli, run_agent_task
+from poppy.core.storage import data_path, tavily_key, write_json
 from poppy.core.system_features import AppLauncherIndexer
 from poppy.ui.components import IconButton
 from poppy.ui.cursor_bubble import CursorBubble
 from poppy.ui.icons import Icons
-from poppy.ui.live_assistant import LiveAssistant
+from poppy.ui.live_assistant import LiveAssistant, _normalize_agent_model
 from poppy.ui.screen_assistant import LiveInk, ScreenAssistant
 
 
@@ -92,6 +93,7 @@ class ActionPanel(CursorBubble):
 
 class ActionController(QObject):
     tab_result = Signal(int, object)
+    agent_result = Signal(int, object)
 
     def __init__(self, notch, open_tab):
         super().__init__(notch)
@@ -123,6 +125,9 @@ class ActionController(QObject):
         self._window_at_open = None
         self._tab_reading = False
         self.tab_result.connect(self._report_tabs)
+        self._agent_cancel = None
+        self._agent_has_turn = False
+        self.agent_result.connect(self._on_agent_result)
         self._ink = self._ink_region = None
         self._poll = QTimer(self, interval=40)
         self._poll.timeout.connect(self._sample)
@@ -133,7 +138,18 @@ class ActionController(QObject):
     def recording(self):
         return self._mic is not None or self._conversation.active
 
+    def _agent_config(self):
+        cfg = getattr(self._notch, "config", None)
+        agent = cfg.get("agent") if isinstance(cfg, dict) else None
+        return agent if isinstance(agent, dict) else {}
+
+    def _agent_primary_available(self):
+        agent = self._agent_config()
+        return agent.get("primary") is True and detect_agent_cli(agent.get("backend", "agy")) is not None
+
     def _live_available(self):
+        if self._agent_primary_available():
+            return False
         return bool(self._keys.get("gemini") and self._config.get("live_assistant", True))
 
     def configure(self, config):
@@ -164,6 +180,11 @@ class ActionController(QObject):
         self._render()
 
     def _hint(self):
+        if self._agent_primary_available():
+            backend = self._agent_config().get("backend", "agy")
+            if self._shortcut and self._provider:
+                return f"Hold Ctrl+Alt+A or type a command ({backend} CLI)."
+            return f"Type a command for {backend} CLI." if not self._provider else f"Speak or type a command ({backend} CLI)."
         if not self._provider:
             return "Type a command. Add a Gemini or Groq key in Voice typing to speak."
         if not self._session_hwnd:
@@ -254,7 +275,7 @@ class ActionController(QObject):
             return
         panel = self._panel
         panel.command_row.setVisible(not panel.voice_only)
-        busy = self._phase in {"listening", "live", "batch"}
+        busy = self._phase in {"listening", "live", "batch", "agent"}
         panel.avatar_state("listen" if self._mic is not None else "think" if busy else "idle")
         panel.command.setEnabled(not busy)
         panel.mic.setEnabled(bool(self._provider and self._session_hwnd) and (not busy or self._mic is not None))
@@ -473,6 +494,9 @@ class ActionController(QObject):
         self._turn += 1
         self._pending = None
         self._spoken_approval = None
+        if self._agent_cancel is not None:
+            self._agent_cancel.set()
+            self._agent_cancel = None
         if self._speech is not None:
             self._speech.stop()
         self._phase = ""
@@ -502,6 +526,101 @@ class ActionController(QObject):
             ink.hide()
             ink.deleteLater()
 
+    def _try_oral_agent_switch(self, text: str) -> bool:
+        phrase = " ".join((text or "").casefold().replace("-", " ").rstrip(".!?").split())
+        prefixes = ("switch to ", "use ", "change to ", "set agent ", "set effort ", "switch agent ")
+        if not phrase.startswith(prefixes):
+            return False
+        body = phrase.split(" ", 2)[-1] if phrase.startswith(
+            ("switch to ", "change to ", "set agent ", "set effort ", "switch agent ")) else phrase.split(" ", 1)[-1]
+        targets = ("live mode", "gemini live", "agy", "antigravity", "gemini cli", "claude",
+                   "cli mode", "agent mode", "hydrogen", "carbon", "neon", "sonnet", "opus", "effort")
+        if not any(tok in body for tok in targets):
+            return False
+        notch_cfg = getattr(self._notch, "config", None)
+        if not isinstance(notch_cfg, dict):
+            return False
+        agent = {
+            "backend": "agy",
+            "model": "gemini-4-hydrogen-low",
+            "effort": "low",
+            "primary": True,
+            **self._agent_config(),
+        }
+        if "live mode" in body or "gemini live" in body:
+            agent["primary"] = False
+            msg = "Switched to Gemini Live mode."
+        else:
+            agent["primary"] = True
+            if any(k in body for k in ("agy", "antigravity", "cli mode", "agent mode")):
+                agent["backend"] = "agy"
+            elif "gemini cli" in body:
+                agent["backend"] = "gemini"
+            elif "claude" in body:
+                agent["backend"] = "claude"
+                if not any(k in body for k in ("hydrogen", "carbon", "neon")):
+                    agent["model"] = _normalize_agent_model(body)
+            for fam in ("hydrogen", "carbon", "neon", "sonnet", "opus"):
+                if fam in body:
+                    agent["model"] = _normalize_agent_model(body[body.index(fam):])
+                    break
+            for eff in ("low", "medium", "high"):
+                if eff in body.split():
+                    agent["effort"] = eff
+                    break
+            msg = f"Switched to {agent['backend']} ({agent['model']}, {agent['effort']} effort)."
+        notch_cfg["agent"] = agent
+        try:
+            write_json(data_path("config.json"), notch_cfg)
+        except OSError:
+            pass
+        self._respond(msg)
+        return True
+
+    def _run_agent_command(self, command: str, *, spoken: bool):
+        agent = self._agent_config()
+        backend = str(agent.get("backend") or "agy")
+        model = str(agent.get("model") or "gemini-4-hydrogen-low")
+        effort = str(agent.get("effort") or "low")
+        turn = self._turn
+        cancel = Event()
+        self._agent_cancel = cancel
+        self._phase = "agent"
+        self._show(activate=False)
+        self._render(f"Working ({model})…")
+        fg_win = self._window_at_open if QApplication.platformName() == "windows" else None
+        fg_title = active_window_title(fg_win) if fg_win else ""
+        prompt = f"[Active window: {fg_title}] {command}" if fg_title else command
+        cont = self._agent_has_turn
+
+        def worker():
+            res = run_agent_task(
+                prompt, cancel, backend=backend, model=model, effort=effort,
+                desktop_prompt=True, continue_session=cont,
+            )
+            try:
+                self.agent_result.emit(turn, (spoken, res))
+            except RuntimeError:
+                pass
+
+        Thread(target=worker, name="Poppy Agent CLI", daemon=True).start()
+
+    def _on_agent_result(self, turn: int, payload):
+        if turn != self._turn or self._phase != "agent":
+            return
+        spoken, res = payload
+        self._phase = ""
+        self._agent_cancel = None
+        if res.get("verified"):
+            self._agent_has_turn = True
+            reply = " ".join((res.get("output") or "Done.").split())[:260]
+            self._voice_reply = spoken
+            self._respond(reply)
+        else:
+            err = res.get("output") or res.get("error") or "Agent CLI failed."
+            self._voice_reply = spoken
+            self._respond(f"Couldn’t finish: {str(err).splitlines()[0][:180]}")
+
     def submit(self, text, *, spoken=False):
         if not spoken and self._phase in {"listening", "live", "batch"}:
             return
@@ -510,6 +629,8 @@ class ActionController(QObject):
         self.reset()
         self._voice_reply = spoken
         phrase = text.casefold().strip().rstrip(".!?")
+        if self._try_oral_agent_switch(text):
+            return
         if approval and phrase in {"yes", "confirm", "go ahead", "do it"}:
             self._pending, self._confirm_until, draft, self._typing_target, self._timer_snapshot = approval
             self._panel.draft.setPlainText(draft)
@@ -566,6 +687,9 @@ class ActionController(QObject):
             schedule = scheduled_open(command)
             if schedule:
                 self._offer_schedule(*schedule)
+                return
+            if command and self._agent_primary_available():
+                self._run_agent_command(command, spoken=spoken)
                 return
             address = browser_address(command)
             if address:

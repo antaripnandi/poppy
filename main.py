@@ -50,6 +50,10 @@ def load_config() -> dict:
             for section, default in defaults.items():
                 if isinstance(default, dict) and section in config and not isinstance(config[section], dict):
                     config[section] = default
+            agent_defaults = defaults.get("agent")
+            if isinstance(agent_defaults, dict):
+                existing_agent = config.get("agent")
+                config["agent"] = {**agent_defaults, **(existing_agent if isinstance(existing_agent, dict) else {})}
             media = config.get("media", {})
             migrate_cookie = isinstance(media, dict) and bool(media.get("spotify_sp_dc"))
             if migrate_cookie:
@@ -129,6 +133,11 @@ def _check_install():
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--agent-tool":
+        from poppy.core.agent_bridge import run_cli_tool
+
+        return run_cli_tool(sys.argv[2:])
+
     # Windows DPI awareness & rendering hints
     os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
 

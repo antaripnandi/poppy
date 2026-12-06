@@ -157,6 +157,7 @@
   "agent": {
     "backend": "agy",
     "model": "gemini-4-hydrogen-low",
-    "effort": "low"
+    "effort": "low",
+    "primary": true
   }
 }

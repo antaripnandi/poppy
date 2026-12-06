@@ -497,7 +497,7 @@ class MediaManager(QObject):
                 if not await action():
                     return {"error": "media_action_declined"}
             expected = {"PLAYING"} if operation == "play" else {"PAUSED", "STOPPED"}
-            for _ in range(8):
+            for _ in range(15):
                 if cancel.is_set():
                     return {"error": "cancelled"}
                 info = session.get_playback_info()
