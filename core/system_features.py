@@ -52,7 +52,7 @@ def _windows_com_interface(class_id, interface_id):
 
 def current_desktop_windows():
     """List titled app windows on the current desktop through the public shell API."""
-    user32 = ctypes.WinDLL("user32")
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
     dwmapi = ctypes.WinDLL("dwmapi")
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
@@ -66,7 +66,7 @@ def current_desktop_windows():
     windows = []
     with _windows_com_interface("aa509086-5ca9-4c25-8f95-589d3c07b48a",
                                 "a5cd92ff-29be-454c-8d04-d82879fb3f1b") as (manager, table):
-        on_current = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, wintypes.HWND,
+        on_current = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.HWND,
                                        ctypes.POINTER(wintypes.BOOL))(table[3])
 
         @callback_type
@@ -90,7 +90,8 @@ def current_desktop_windows():
                 windows.append((int(hwnd), title.value.strip()))
             return True
 
-        if not user32.EnumWindows(collect, 0):
+        ctypes.set_last_error(0)
+        if not user32.EnumWindows(collect, 0) and ctypes.get_last_error():
             raise OSError("Windows could not list open windows.")
     return windows
 
