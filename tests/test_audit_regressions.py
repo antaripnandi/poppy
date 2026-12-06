@@ -1162,39 +1162,74 @@ def test_agent_bridge_server_and_wake_com_mta(tmp_path, monkeypatch, audit_app):
     assert calls == [("init", pythoncom.COINIT_MULTITHREADED), ("uninit", None)]
 
 
-def test_play_spotify_track_and_tool_declaration(audit_app, monkeypatch):
+def test_computer_use_visual_loop_executes_and_verifies(audit_app, monkeypatch):
     from threading import Event
-    from poppy.core import live_desktop
-    from poppy.core.live_tools import arguments, declarations, local_permission
+    from poppy.core import computer_use, live_desktop
+    from poppy.core.live_tools import declarations
+    from poppy.ui.live_assistant import Call, LiveAssistant
 
     decls = declarations(False, app_control=True, planned_only=True, agent_primary=True)
-    assert "play_spotify" in {item["name"] for item in decls}
-    args = arguments("play_spotify", {"query": "Bluebird"}, tavily=False)
-    assert args == {"query": "Bluebird"}
-    assert local_permission("play_spotify", args, "open spotify and play bluebird", prior_urls={}, prior_file=None) is True
+    names = {item["name"] for item in decls}
+    assert "run_desktop_task" in names and "play_spotify" not in names
 
+    clicks = []
+    typed = []
+    shortcuts = []
     fg = (123, 456)
-    events = []
     monkeypatch.setattr(live_desktop, "open_registered_app", lambda app, _c: ({"verified": True, "app": app}, fg))
-    monkeypatch.setattr(live_desktop, "foreground_window", lambda: fg)
-    monkeypatch.setattr(live_desktop, "window_exe_path", lambda _hwnd: r"C:\App\Spotify.exe")
+    monkeypatch.setattr(computer_use, "foreground_window", lambda: fg)
+    monkeypatch.setattr(live_desktop, "window_context", lambda _w: {"app": "Spotify", "title": "Spotify"})
+    monkeypatch.setattr(live_desktop, "list_windows", lambda _c: {"windows": [{"title": "Spotify"}]})
+    monkeypatch.setattr(
+        computer_use, "send_pointer_action",
+        lambda kind, px, py, **_kw: clicks.append((kind, px, py)) or True,
+    )
+    monkeypatch.setattr(live_desktop, "_type_unicode_text", lambda _w, text: typed.append(text) or True)
     monkeypatch.setattr(
         live_desktop, "send_safe_shortcut",
-        lambda _w, keys, _c: events.append(("key", keys)) or {"requested": True, "shortcut": keys},
-    )
-    monkeypatch.setattr(
-        live_desktop, "_type_unicode_text",
-        lambda _w, text: events.append(("type", text)) or True,
+        lambda _w, keys, _c: shortcuts.append(keys) or {"requested": True, "shortcut": keys},
     )
 
+    decisions = iter([
+        {"thought": "open app", "action": "open_app", "app": "Spotify"},
+        {"thought": "click search", "action": "click", "x": 500, "y": 500, "button": "left"},
+        {"thought": "type query", "action": "type_text", "text": "Bluebird", "clear": True, "enter": False},
+        {"thought": "play top track", "action": "shortcut", "keys": "shift+enter"},
+        {"thought": "now playing updated", "action": "done", "summary": "Playing Bluebird in Spotify."},
+    ])
     cancel = Event()
     monkeypatch.setattr(cancel, "wait", lambda _s: False)
-    res = live_desktop.play_spotify_track("Bluebird", cancel)
-    assert res == {"verified": True, "app": "Spotify", "query": "Bluebird"}
-    assert events == [
-        ("key", "ctrl+k"),
-        ("key", "ctrl+a"),
-        ("key", "backspace"),
-        ("type", "Bluebird"),
-        ("key", "shift+enter"),
-    ]
+
+    res = computer_use.run_computer_task(
+        "Open Spotify and play Bluebird", "api-key", cancel,
+        capture_fn=lambda: (b"fakejpeg", (0, 0, 1920, 1080)),
+        model_fn=lambda _k, _s, _j: next(decisions),
+    )
+    assert res == {"verified": True, "steps": 5, "output": "Playing Bluebird in Spotify."}
+    assert clicks == [("click", 960, 540)]
+    assert typed == ["Bluebird"]
+    assert shortcuts == ["ctrl+a", "backspace", "shift+enter"]
+
+    cancelled = Event()
+    cancelled.set()
+    assert computer_use.run_computer_task(
+        "anything", "api-key", cancelled, capture_fn=lambda: (b"fakejpeg", (0, 0, 1920, 1080)),
+    ) == {"error": "cancelled"}
+
+    dummy = SimpleNamespace(
+        _api_key="live-key",
+        _capture_screen_blocking=lambda _c: (b"fakejpeg", (0, 0, 1920, 1080)),
+        _agent_backend="agy",
+        _agent_model="gemini-4-hydrogen-low",
+        _agent_effort="low",
+        _agent_has_turn=False,
+    )
+    seen = []
+    monkeypatch.setattr(
+        computer_use, "run_computer_task",
+        lambda task, api_key, _c, **kw: seen.append((task, api_key)) or {"verified": True, "output": "OK"},
+    )
+    call = Call("cu1", "run_desktop_task", {"task": "Do visual step"}, Event(), 0.0)
+    out, local = LiveAssistant._run_tool(dummy, call, None, None, None, None, None, None, (), None)
+    assert local is None and out == {"verified": True, "output": "OK"}
+    assert seen == [("Do visual step", "live-key")]

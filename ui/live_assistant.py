@@ -12,11 +12,13 @@ from uuid import uuid4
 from pywintypes import error as WindowsError
 
 from PySide6.QtCore import (
-    QEasingCurve, QObject, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, QThread, QTimer, Qt, QUrl, Signal, Slot,
+    QBuffer, QByteArray, QEasingCurve, QIODevice, QObject, QPoint, QPointF, QPropertyAnimation, QRectF, QSize,
+    QThread, QTimer, Qt, QUrl, Signal, Slot,
 )
 from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication, QPainterPath, QRegion
 from PySide6.QtWidgets import QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMenu, QVBoxLayout
 
+from poppy.core import computer_use
 from poppy.core import dictation_windows as native
 from poppy.core import live_desktop as desktop
 from poppy.core.app_mixer import apply_app_volume
@@ -390,6 +392,7 @@ class LiveAssistant(QObject):
     send_image = Signal(bytes)
     send_image_response = Signal(bytes, object)
     send_audio_devices = Signal(bytes, object)
+    capture_requested = Signal(object)
     worked = Signal(object, object, object)
 
     def __init__(self, notch, open_tab):
@@ -427,6 +430,7 @@ class LiveAssistant(QObject):
         self._plan = None
         self._reset_plan_turn()
         self._plan_key = ""
+        self._api_key = ""
         self._plan_review = LivePlanReview(self)
         self._plan_review.finished.connect(self._reviewed_plan)
         self._file_until = 0.0
@@ -445,6 +449,7 @@ class LiveAssistant(QObject):
         self._waiting = {}
         self._waiting_timer = QTimer(self, interval=80)
         self._waiting_timer.timeout.connect(self._advance)
+        self.capture_requested.connect(self._capture_monitor_for_agent, Qt.ConnectionType.QueuedConnection)
         self.worked.connect(self._complete)
 
     @property
@@ -482,6 +487,7 @@ class LiveAssistant(QObject):
         self._speech = self._reply = ""
         self._new_turn = True
         self._plan_key = key
+        self._api_key = key
         self._reset_plan_turn()
         self._file_until = 0.0
         self._confirmation_at = self._utterance_at = 0.0
@@ -966,7 +972,7 @@ class LiveAssistant(QObject):
             self._call_count += 1
             mutating = call.name in {"insert_text", "revise_text", "undo_edit", "open_app", "open_page",
                                      "switch_window", "open_file", "poppy_tab", "focus_timer", "switch_browser_tab",
-                                     "scroll_window", "media_playback", "play_spotify", "close_window", "move_pointer",
+                                     "scroll_window", "media_playback", "close_window", "move_pointer",
                                      "confirm_recycle", "look_at_screen", "system_volume", "system_brightness",
                                      "sticky_note", "clean_copied_link", "act_in_app", "confirm_click", "press_enter",
                                      "tab_action"}
@@ -1452,15 +1458,14 @@ class LiveAssistant(QObject):
             self._result(call, {"scroll_dispatched": dispatched, "verified": False})
             return
         self._status(
-            f"Working ({self._agent_model})" if name == "run_desktop_task"
-            else "Playing on Spotify" if name == "play_spotify"
+            "Working on screen" if (name == "run_desktop_task" and getattr(self, "_api_key", ""))
+            else f"Working ({self._agent_model})" if name == "run_desktop_task"
             else "Searching" if name in {"search_web", "extract_page", "get_weather", "find_file"}
             else "Working"
         )
         call.deadline = time.monotonic() + (
             95 if name in {"confirm_agent_task", "run_desktop_task"}
-            else 12 if TOOLS[name].background or name == "play_spotify"
-            else 9 if name == "open_app" else 6
+            else 12 if TOOLS[name].background else 9 if name == "open_app" else 6
         )
         self._jobs[call.id] = call
         foreground, focus, window, edit, file = self._foreground, self._focus, self._window, self._edit, self._file
@@ -1613,6 +1618,13 @@ class LiveAssistant(QObject):
                 click_target[0], click_target[1], cancel, approved=click_target,
                 **({"pointer": "click"} if len(click_target) == 5 else {}))
         if name == "run_desktop_task":
+            api_key = getattr(self, "_api_key", "")
+            if api_key:
+                res = computer_use.run_computer_task(
+                    args["task"], api_key, cancel,
+                    capture_fn=lambda: self._capture_screen_blocking(cancel),
+                )
+                return res, None
             res = desktop.run_agent_task(
                 args["task"], cancel, backend=self._agent_backend, model=self._agent_model,
                 effort=self._agent_effort, desktop_prompt=True, continue_session=self._agent_has_turn,
@@ -1634,8 +1646,6 @@ class LiveAssistant(QObject):
             return desktop.tab_action(window or foreground, args["operation"], args.get("app"), cancel), None
         if name == "media_playback":
             return self._notch.media_manager.control_playback(args["operation"], args.get("source"), cancel), None
-        if name == "play_spotify":
-            return desktop.play_spotify_track(args["query"], cancel), None
         if name == "open_app":
             return desktop.open_registered_app(args["app"], cancel)
         if name == "switch_window":
@@ -1869,6 +1879,54 @@ class LiveAssistant(QObject):
         self._last_verified_steps = []
         self._enter_until = 0.0
         self._edit = self._file = self._window = self._research = None
+
+    @Slot(object)
+    def _capture_monitor_for_agent(self, box):
+        try:
+            screen = None
+            fg = foreground_window()
+            if fg and fg[0]:
+                try:
+                    import win32api
+
+                    device = win32api.GetMonitorInfo(win32api.MonitorFromWindow(fg[0], 2))["Device"]
+                    screen = next((s for s in QGuiApplication.screens() if s.name().casefold() == device.casefold()), None)
+                except Exception:
+                    screen = None
+            if screen is None:
+                screen = QGuiApplication.primaryScreen()
+            if screen is None:
+                box["result"] = (b"", None)
+                return
+            image, bounds = screen_snapshot(screen.name())
+            if image.isNull():
+                box["result"] = (b"", None)
+                return
+            if bounds is None:
+                geom = screen.geometry()
+                bounds = (geom.x(), geom.y(), geom.x() + geom.width(), geom.y() + geom.height())
+            if image.width() > 1280:
+                image = image.scaledToWidth(1280, Qt.TransformationMode.SmoothTransformation)
+            ba = QByteArray()
+            buf = QBuffer(ba)
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            if not image.save(buf, "JPEG", 78):
+                box["result"] = (b"", None)
+                return
+            box["result"] = (bytes(ba), bounds)
+        except Exception:
+            box["result"] = (b"", None)
+        finally:
+            box["event"].set()
+
+    def _capture_screen_blocking(self, cancel):
+        done = Event()
+        box = {"event": done, "result": (b"", None)}
+        self.capture_requested.emit(box)
+        deadline = time.monotonic() + 3.0
+        while not done.is_set() and not cancel.is_set() and time.monotonic() < deadline:
+            cancel.wait(0.02)
+        return box.get("result", (b"", None))
 
     @Slot()
     def _thread_finished(self):

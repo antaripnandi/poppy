@@ -90,15 +90,15 @@ def setup_message(declarations, handle="", *, google_search=False, roman=False, 
     if google_search:
         tools.append({"googleSearch": {}})
     agent_prefix = (
-        "AUTONOMOUS AGENT MODE: For playing a specific song, artist, or playlist on Spotify, call play_spotify(query) "
-        "immediately (fast ~2s native path, do NOT use run_desktop_task). For a simple single-step action like "
-        "opening/switching/closing an app, play/pause/next/previous media, volume, or brightness, call the fast "
-        "direct tool immediately (open_app, switch_window, close_window, media_playback, system_volume, "
-        "system_brightness). For ANY other multi-step, in-app search/click/type, browser, file, coding, or complex "
-        "task, immediately call run_desktop_task once with the user's full request in plain English (do NOT use "
-        "plan_actions for these tasks). Never ask for confirmation before calling run_desktop_task for normal "
-        "app/search/media actions. When the user asks to switch model, backend, or effort (e.g. 'switch to hydrogen "
-        "medium', 'use carbon low', 'switch to live mode'), call switch_agent_model. "
+        "AUTONOMOUS AGENT MODE: For a simple single-step action like opening/switching/closing an app, "
+        "play/pause/next/previous media, volume, or brightness, call the fast direct tool immediately "
+        "(open_app, switch_window, close_window, media_playback, system_volume, system_brightness). "
+        "For ANY task that needs seeing the screen, clicking, searching, typing inside any app (Spotify, "
+        "browsers, editors, settings, or new apps), or multiple steps, immediately call run_desktop_task once "
+        "with the user's full request in plain English (do NOT use plan_actions for these tasks). Never ask for "
+        "confirmation before calling run_desktop_task for normal app/search/media actions. When the user asks "
+        "to switch model, backend, or effort (e.g. 'switch to hydrogen medium', 'use carbon low', 'switch to "
+        "live mode'), call switch_agent_model. "
         if agent_primary else ""
     )
     instruction = agent_prefix + _INSTRUCTION + (
