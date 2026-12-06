@@ -118,6 +118,10 @@ def _dispatch_cli_tool(argv: list[str]) -> dict:
         if vk is None:
             return {"error": "unsupported_media_op"}
         return {"verified": True, "operation": op} if _send_vk(vk) else {"error": "input_blocked"}
+    if cmd == "play-spotify":
+        if not rest:
+            return {"error": "missing_query"}
+        return desktop.play_spotify_track(" ".join(rest), cancel)
     if cmd == "screenshot":
         from PySide6.QtGui import QGuiApplication
         from poppy.core.screen_assistant import visible_window_snapshot

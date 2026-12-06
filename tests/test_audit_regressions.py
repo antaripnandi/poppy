@@ -1160,3 +1160,41 @@ def test_agent_bridge_server_and_wake_com_mta(tmp_path, monkeypatch, audit_app):
     listener._listen_loop = noop_listen
     listener._run()
     assert calls == [("init", pythoncom.COINIT_MULTITHREADED), ("uninit", None)]
+
+
+def test_play_spotify_track_and_tool_declaration(audit_app, monkeypatch):
+    from threading import Event
+    from poppy.core import live_desktop
+    from poppy.core.live_tools import arguments, declarations, local_permission
+
+    decls = declarations(False, app_control=True, planned_only=True, agent_primary=True)
+    assert "play_spotify" in {item["name"] for item in decls}
+    args = arguments("play_spotify", {"query": "Bluebird"}, tavily=False)
+    assert args == {"query": "Bluebird"}
+    assert local_permission("play_spotify", args, "open spotify and play bluebird", prior_urls={}, prior_file=None) is True
+
+    fg = (123, 456)
+    events = []
+    monkeypatch.setattr(live_desktop, "open_registered_app", lambda app, _c: ({"verified": True, "app": app}, fg))
+    monkeypatch.setattr(live_desktop, "foreground_window", lambda: fg)
+    monkeypatch.setattr(live_desktop, "window_exe_path", lambda _hwnd: r"C:\App\Spotify.exe")
+    monkeypatch.setattr(
+        live_desktop, "send_safe_shortcut",
+        lambda _w, keys, _c: events.append(("key", keys)) or {"requested": True, "shortcut": keys},
+    )
+    monkeypatch.setattr(
+        live_desktop, "_type_unicode_text",
+        lambda _w, text: events.append(("type", text)) or True,
+    )
+
+    cancel = Event()
+    monkeypatch.setattr(cancel, "wait", lambda _s: False)
+    res = live_desktop.play_spotify_track("Bluebird", cancel)
+    assert res == {"verified": True, "app": "Spotify", "query": "Bluebird"}
+    assert events == [
+        ("key", "ctrl+k"),
+        ("key", "ctrl+a"),
+        ("key", "backspace"),
+        ("type", "Bluebird"),
+        ("key", "shift+enter"),
+    ]

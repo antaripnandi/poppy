@@ -355,6 +355,7 @@ _SAFE_SHORTCUTS = {
     "pageup": ((), win32con.VK_PRIOR),
     "pagedown": ((), win32con.VK_NEXT),
     "f5": ((), win32con.VK_F5),
+    "shift+enter": ((win32con.VK_SHIFT,), win32con.VK_RETURN),
     "alt+left": ((win32con.VK_MENU,), win32con.VK_LEFT),
     "alt+right": ((win32con.VK_MENU,), win32con.VK_RIGHT),
 }
@@ -424,6 +425,57 @@ def detect_agent_cli(preferred="auto"):
     return None
 
 
+def play_spotify_track(query, cancel):
+    """Focus Spotify, open Ctrl+K quick search, type query, wait briefly, and press Shift+Enter to play."""
+    text = (query or "").strip()
+    if not text:
+        return {"error": "missing_query"}
+    if cancel.is_set():
+        return {"error": "cancelled"}
+    open_res, window = open_registered_app("Spotify", cancel)
+    if "error" in open_res:
+        return open_res
+    fg = window
+    deadline = time.monotonic() + 2.0
+    fallback_deadline = time.monotonic() + 0.3
+    while not cancel.is_set():
+        cur = foreground_window()
+        if cur and cur[1] != os.getpid():
+            exe = ""
+            try:
+                exe = Path(window_exe_path(cur[0])).stem.casefold()
+            except Exception:
+                exe = ""
+            if "spotify" in exe or (window is not None and cur == window):
+                fg = cur
+                break
+            if time.monotonic() >= fallback_deadline and open_res.get("verified"):
+                fg = cur
+                break
+        if time.monotonic() >= deadline:
+            break
+        cancel.wait(0.1)
+    if cancel.is_set():
+        return {"error": "cancelled"}
+    if not fg or fg[1] == os.getpid() or foreground_window() != fg:
+        return {"error": "spotify_not_focused"}
+    res = send_safe_shortcut(fg, "ctrl+k", cancel)
+    if "error" in res:
+        return res
+    if cancel.wait(0.25):
+        return {"error": "cancelled"}
+    send_safe_shortcut(fg, "ctrl+a", cancel)
+    send_safe_shortcut(fg, "backspace", cancel)
+    if not _type_unicode_text(fg, text):
+        return {"error": "type_failed"}
+    if cancel.wait(1.0):
+        return {"error": "cancelled"}
+    play_res = send_safe_shortcut(fg, "shift+enter", cancel)
+    if "error" in play_res:
+        return play_res
+    return {"verified": True, "app": "Spotify", "query": text}
+
+
 def _desktop_agent_prompt(task: str) -> str:
     from poppy.core.agent_bridge import bridge_command
 
@@ -440,11 +492,12 @@ def _desktop_agent_prompt(task: str) -> str:
         f"- {bridge} type-text <text> [--enter]\n"
         f"- {bridge} shortcut <keys>  (ctrl+k, ctrl+l, ctrl+f, enter, space, tab, escape, alt+left)\n"
         f"- {bridge} media <play|pause|toggle|next|previous>\n"
+        f"- {bridge} play-spotify <query>\n"
         f"- {bridge} screenshot\n"
         f"- {bridge} copy-text <text>\n"
         "Complete every needed step in one pass before replying. "
-        "Example to search & play in Spotify: run open-app Spotify, shortcut ctrl+k, "
-        "type-text \"<song>\" --enter, or use screenshot + click-point if needed. "
+        "Example to search & play in Spotify: run play-spotify \"<song>\" (or ctrl+k, type-text, wait 1s, "
+        "shortcut shift+enter), or use screenshot + click-point if needed. "
         "Reply in 1-2 short, natural spoken sentences with what actually happened.\n\n"
         f"User request: {task}"
     )

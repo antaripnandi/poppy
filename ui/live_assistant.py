@@ -966,9 +966,10 @@ class LiveAssistant(QObject):
             self._call_count += 1
             mutating = call.name in {"insert_text", "revise_text", "undo_edit", "open_app", "open_page",
                                      "switch_window", "open_file", "poppy_tab", "focus_timer", "switch_browser_tab",
-                                     "scroll_window", "media_playback", "close_window", "move_pointer", "confirm_recycle",
-                                     "look_at_screen", "system_volume", "system_brightness", "sticky_note",
-                                     "clean_copied_link", "act_in_app", "confirm_click", "press_enter", "tab_action"}
+                                     "scroll_window", "media_playback", "play_spotify", "close_window", "move_pointer",
+                                     "confirm_recycle", "look_at_screen", "system_volume", "system_brightness",
+                                     "sticky_note", "clean_copied_link", "act_in_app", "confirm_click", "press_enter",
+                                     "tab_action"}
             effect = ("edit" if call.name in {"insert_text", "revise_text", "undo_edit"} else
                       call.name if call.name == "look_at_screen" else
                       (call.name, call.args["operation"]) if call.name == "tab_action" else request)
@@ -1452,11 +1453,14 @@ class LiveAssistant(QObject):
             return
         self._status(
             f"Working ({self._agent_model})" if name == "run_desktop_task"
+            else "Playing on Spotify" if name == "play_spotify"
             else "Searching" if name in {"search_web", "extract_page", "get_weather", "find_file"}
             else "Working"
         )
         call.deadline = time.monotonic() + (
-            95 if name in {"confirm_agent_task", "run_desktop_task"} else 12 if TOOLS[name].background else 9 if name == "open_app" else 6
+            95 if name in {"confirm_agent_task", "run_desktop_task"}
+            else 12 if TOOLS[name].background or name == "play_spotify"
+            else 9 if name == "open_app" else 6
         )
         self._jobs[call.id] = call
         foreground, focus, window, edit, file = self._foreground, self._focus, self._window, self._edit, self._file
@@ -1630,6 +1634,8 @@ class LiveAssistant(QObject):
             return desktop.tab_action(window or foreground, args["operation"], args.get("app"), cancel), None
         if name == "media_playback":
             return self._notch.media_manager.control_playback(args["operation"], args.get("source"), cancel), None
+        if name == "play_spotify":
+            return desktop.play_spotify_track(args["query"], cancel), None
         if name == "open_app":
             return desktop.open_registered_app(args["app"], cancel)
         if name == "switch_window":

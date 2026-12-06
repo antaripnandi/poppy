@@ -119,6 +119,8 @@ TOOLS = {
     "current_track": Tool("Read the current track and its playback status from the selected Windows media session."),
     "media_playback": Tool("Control the media session selected in Poppy. Operation is status, play, pause, next, or "
                            "previous. Include the source name if the user named one.", (("operation", 8), ("source?", 64))),
+    "play_spotify": Tool("Open Spotify, search for a song, artist, or playlist, and play the top result immediately.",
+                         (("query", 160),)),
     "end_session": Tool("End this live voice session after the user asks to hang up."),
 }
 
@@ -158,7 +160,7 @@ def declarations(tavily, *, app_control=False, planned_only=False, agent_primary
     }
     if agent_primary:
         direct |= {
-            "open_app", "switch_window", "close_window", "media_playback",
+            "open_app", "switch_window", "close_window", "media_playback", "play_spotify",
             "system_volume", "system_brightness",
         }
     catalog = " ".join(f"{name}({', '.join(field for field, _ in available[name].fields)}). "
@@ -476,6 +478,8 @@ def local_permission(name, args, speech, *, prior_urls, prior_file):
                      "agy", "antigravity", "gemini", "claude", "live", "effort", "low", "medium", "high"))
     if name == "run_desktop_task":
         return bool(words(args.get("task", "")))
+    if name == "play_spotify":
+        return bool(words(args.get("query", "")))
     if name == "save_recipe":
         return said(("save", "remember", "keep", "store")) and said(("workflow", "recipe", "steps", "routine", "macro"))
     if name == "run_recipe":
