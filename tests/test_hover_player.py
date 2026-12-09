@@ -406,7 +406,7 @@ def test_peek_seeks_and_fixed_color_survives_layout_changes(audit_app, monkeypat
     for layout, mode in (("Deck", "Dark"), ("Daily", "Light"), ("Console", "Dark")):
         window._apply_live_appearance({"layout": layout, "mode": mode, "peek_color_source": "fixed", "peek_color": "#244f58"})
         assert window.grab().toImage().pixelColor(window.width() // 2, 6) == QColor("#244f58")
-        assert "background: transparent" in window.btn_peek_play.styleSheet()
+        assert "border-radius: 15px" in window.btn_peek_play.styleSheet()
         assert not window.btn_peek_play.icon().isNull()
     window.close()
 

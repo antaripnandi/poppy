@@ -167,18 +167,6 @@ _DARK_MENU_STYLE = """
 """
 
 
-_DESKTOP_SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
-
-
-class _MONITORINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("rcMonitor", wintypes.RECT),
-        ("rcWork", wintypes.RECT),
-        ("dwFlags", wintypes.DWORD),
-    ]
-
-
 class DynamicNotchWindow(QWidget):
     PEEK_SIZE = (316, 108)
     # Relative to the drawer duration. The second value is the initial speed
@@ -256,7 +244,6 @@ class DynamicNotchWindow(QWidget):
         self.clip_mgr = ClipboardHistoryManager(parent=self)
         self._is_pinned = False
         self._is_screen_shielded = False
-        self._hidden_for_fullscreen = False
         self._notch_shadow = None
         self._annotation_overlay = None
         self._floating_windows = []
@@ -497,7 +484,10 @@ class DynamicNotchWindow(QWidget):
         ):
             button.clicked.connect(callback)
             button.setEnabled(False)
-            button.setFixedHeight(26)
+            if button is self.btn_peek_play:
+                button.setFixedSize(30, 30)
+            else:
+                button.setFixedSize(28, 28)
             controls.addWidget(button, 1, Qt.AlignmentFlag.AlignCenter)
         player.addLayout(controls)
 
@@ -1063,57 +1053,21 @@ class DynamicNotchWindow(QWidget):
             remaining_ms += (59 - now.second) * 1000
         self._clock_timer.start(remaining_ms)
 
-    def _is_fullscreen_app_active(self) -> bool:
-        if QApplication.platformName() != "windows":
-            return False
+    def _ensure_topmost(self) -> None:
+        if (QApplication.platformName() != "windows"
+                or not self.isVisible()
+                or self._shutting_down
+                or QApplication.activePopupWidget() is not None):
+            return
         try:
-            state = ctypes.c_int()
-            if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
-                return False
-            if state.value not in (2, 3, 4):
-                return False
-            user32 = ctypes.windll.user32
-            fg = user32.GetForegroundWindow()
-            if not fg:
-                return False
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
-            if pid.value == os.getpid():
-                return False
-            if state.value in (3, 4):
-                return True
-            cls_buf = ctypes.create_unicode_buffer(128)
-            user32.GetClassNameW(fg, cls_buf, len(cls_buf))
-            if cls_buf.value in _DESKTOP_SHELL_CLASSES:
-                return False
-            rect = wintypes.RECT()
-            if not user32.GetWindowRect(fg, ctypes.byref(rect)):
-                return False
-            monitor = user32.MonitorFromWindow(fg, 2)
-            if not monitor:
-                return False
-            info = _MONITORINFO(cbSize=ctypes.sizeof(_MONITORINFO))
-            if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-                return False
-            mon = info.rcMonitor
-            return (
-                rect.left <= mon.left
-                and rect.top <= mon.top
-                and rect.right >= mon.right
-                and rect.bottom >= mon.bottom
-            )
+            hwnd = wintypes.HWND(int(self.winId()))
+            # SWP_NOSIZE (0x0001) | SWP_NOMOVE (0x0002) | SWP_NOACTIVATE (0x0010)
+            ctypes.windll.user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0013)
         except Exception:
-            return False
+            pass
 
     def _update_system_metrics(self, *, visible_only=False):
-        if self._is_fullscreen_app_active():
-            if not self._is_pinned and self.state == NotchState.COLLAPSED and self.isVisible():
-                self._hidden_for_fullscreen = True
-                self.hide()
-        elif self._hidden_for_fullscreen:
-            self._hidden_for_fullscreen = False
-            if not self._shutting_down:
-                self.show()
+        self._ensure_topmost()
         if self._appearance.get("mode") == "System" and is_light_theme() != resolve_light_mode("System"):
             self._apply_live_appearance(self._appearance)
         self._sync_system_controls()
@@ -1852,7 +1806,7 @@ class DynamicNotchWindow(QWidget):
             self.peek_thumb.setText(Icons.MUSIC)
             self.tab_home.lbl_music_art.setText(Icons.MUSIC)
         else:
-            self.peek_thumb.setPixmap(self.tab_music._rounded_art(artwork, self.peek_thumb.width(), 6))
+            self.peek_thumb.setPixmap(self.tab_music._rounded_art(artwork, self.peek_thumb.width(), 10))
             self.tab_home.lbl_music_art.setPixmap(self.tab_music._rounded_art(
                 artwork, self.tab_home.lbl_music_art.width(), min(6, self.tab_music._art_radius())))
         self._refresh_collapsed_art()
@@ -2000,25 +1954,30 @@ class DynamicNotchWindow(QWidget):
         ink = contrast_ink(color)
         dark_ink = ink == "#000000"
         rgb = "0,0,0" if dark_ink else "255,255,255"
-        muted = f"rgba({rgb},0.78)"
-        self.lbl_peek_title.setStyleSheet(f"color: {ink}; font-family: 'Segoe UI'; font-size: 13px; font-weight: 600;")
-        self.lbl_peek_artist.setStyleSheet(f"color: {muted}; font-family: 'Segoe UI'; font-size: 10px;")
+        muted = f"rgba({rgb},0.68)"
+        play_ink = "#FFFFFF" if dark_ink else "#0A0A0D"
+        play_hover = "rgba(0,0,0,0.82)" if dark_ink else "rgba(255,255,255,0.86)"
+        seek_accent = self._theme.get("accent", "#F5A623") if dark_ink else "#F5A623"
+
+        self.lbl_peek_title.setStyleSheet(f"color: {ink}; font-family: 'Segoe UI'; font-size: 14px; font-weight: 700;")
+        self.lbl_peek_artist.setStyleSheet(f"color: {muted}; font-family: 'Segoe UI'; font-size: 11px;")
         self.lbl_peek_time.setStyleSheet(f"color: {muted}; font-family: 'Segoe UI'; font-size: 10px;")
         self.peek_visualizer.set_ink(QColor(ink))
         font = get_fluent_font_family()
         self.peek_thumb.setStyleSheet(
-            f"color: {ink}; background: rgba({rgb},0.07); border-radius: 6px; "
+            f"color: {ink}; background: rgba({rgb},0.07); border-radius: 10px; "
             f"font-family: '{font}'; font-size: 24px;")
-        self._peek_icons = {action: self._peek_icon(action, ink)
-                            for action in ("Previous", "Play", "Pause", "Next", "Volume", "Muted")}
+        self._peek_icons = {
+            action: self._peek_icon(action, play_ink if action in ("Play", "Pause") else ink)
+            for action in ("Previous", "Play", "Pause", "Next", "Volume", "Muted")
+        }
         self.btn_peek_prev.setIcon(self._peek_icons["Previous"])
         action = "Pause" if self._has_media and self._current_media.get("is_playing") else "Play"
         self.btn_peek_play.setIcon(self._peek_icons[action])
         self.btn_peek_next.setIcon(self._peek_icons["Next"])
         self.btn_peek_volume.setIcon(self._peek_icons["Muted" if self._peek_volume_muted else "Volume"])
-        for button in (self.btn_peek_prev, self.btn_peek_next, self.btn_peek_volume, self.btn_peek_play):
-            size = 18 if button is self.btn_peek_play else 14
-            button.setIconSize(QSize(size, size))
+        for button in (self.btn_peek_prev, self.btn_peek_next, self.btn_peek_volume):
+            button.setIconSize(QSize(14, 14))
             button.setProperty("poppyStyleSource", None)
             button.setStyleSheet(f"""
                 QPushButton {{
@@ -2026,37 +1985,57 @@ class DynamicNotchWindow(QWidget):
                     color: {ink};
                     border: 1px solid transparent;
                     outline: none;
-                    border-radius: 5px;
+                    border-radius: 6px;
                     padding: 0;
                     font-family: '{font}';
                     font-size: 11px;
                 }}
-                QPushButton:hover {{ background: rgba({rgb},0.10); }}
+                QPushButton:hover {{ background: rgba({rgb},0.12); }}
                 QPushButton[poppyKeyboardFocus="true"]:focus {{ background: rgba({rgb},0.28); }}
                 QPushButton:disabled {{ color: {muted}; }}
             """)
+        self.btn_peek_play.setIconSize(QSize(16, 16))
+        self.btn_peek_play.setProperty("poppyStyleSource", None)
+        self.btn_peek_play.setStyleSheet(f"""
+            QPushButton {{
+                background: {ink};
+                color: {play_ink};
+                border: none;
+                outline: none;
+                border-radius: 15px;
+                padding: 0;
+            }}
+            QPushButton:hover {{ background: {play_hover}; }}
+            QPushButton[poppyKeyboardFocus="true"]:focus {{ border: 2px solid {seek_accent}; }}
+            QPushButton:disabled {{ background: rgba({rgb},0.20); }}
+        """)
         self.peek_seek.setStyleSheet(f"""
             QSlider:focus {{ border: none; outline: none; }}
-            QSlider::groove:horizontal {{ height: 2px; background: rgba({rgb},0.23); border-radius: 1px; }}
-            QSlider::sub-page:horizontal {{ background: {muted}; border-radius: 1px; }}
+            QSlider::groove:horizontal {{ height: 4px; background: rgba({rgb},0.16); border-radius: 2px; }}
+            QSlider::sub-page:horizontal {{ background: {seek_accent}; border-radius: 2px; }}
             QSlider::handle:horizontal {{
-                background: {ink}; border: 1px solid {ink}; width: 6px; margin: -3px 0; border-radius: 4px;
+                background: {ink}; border: none; width: 8px; height: 8px; margin: -2px 0; border-radius: 4px;
             }}
-            QSlider::handle:horizontal:focus {{ background: {color.name()}; }}
-            QSlider::handle:horizontal:disabled {{ background: transparent; border-color: transparent; }}
+            QSlider::handle:horizontal:focus {{ background: {seek_accent}; }}
+            QSlider::handle:horizontal:disabled {{ background: transparent; }}
         """)
         self.peek_volume_menu.setStyleSheet(f"""
-            QMenu {{ background: {color.name()}; border: none; border-radius: 8px; padding: 2px; }}
+            QMenu {{
+                background: {color.name()};
+                border: 1px solid rgba({rgb},0.14);
+                border-radius: 14px;
+                padding: 4px;
+            }}
         """)
-        self.lbl_peek_volume.setStyleSheet(f"color: {ink}; font: 11px 'Segoe UI';")
+        self.lbl_peek_volume.setStyleSheet(f"color: {ink}; font: 600 11px 'Segoe UI';")
         self.peek_volume.setStyleSheet(f"""
-            QSlider::groove:vertical {{ width: 4px; background: rgba({rgb},0.23); border-radius: 2px; }}
-            QSlider::add-page:vertical {{ background: {muted}; border-radius: 2px; }}
+            QSlider::groove:vertical {{ width: 6px; background: rgba({rgb},0.16); border-radius: 3px; }}
+            QSlider::add-page:vertical {{ background: {ink}; border-radius: 3px; }}
             QSlider::handle:vertical {{
-                height: 8px; margin: 0 -3px; background: {ink}; border: 1px solid {ink}; border-radius: 5px;
+                height: 8px; width: 8px; margin: 0 -1px; background: {ink}; border: none; border-radius: 4px;
             }}
             QSlider:focus {{ border: none; outline: none; }}
-            QSlider::handle:vertical:focus {{ background: {color.name()}; }}
+            QSlider::handle:vertical:focus {{ background: {seek_accent}; }}
         """)
         if self.state == NotchState.PEEK:
             self.update()
@@ -2439,8 +2418,7 @@ class DynamicNotchWindow(QWidget):
             super().enterEvent(event)
             return
         auto_peek = self.config.get("notch", {}).get("auto_hover_peek", True)
-        if (self.state == NotchState.COLLAPSED and auto_peek and not self._pill_level_timer.isActive()
-                and not self._is_fullscreen_app_active()):
+        if self.state == NotchState.COLLAPSED and auto_peek and not self._pill_level_timer.isActive():
             self._hover_peek_timer.start(140)
         super().enterEvent(event)
 
@@ -2463,7 +2441,7 @@ class DynamicNotchWindow(QWidget):
     def _on_hover_peek_timeout(self):
         auto_peek = self.config.get("notch", {}).get("auto_hover_peek", True)
         if (self.state == NotchState.COLLAPSED and auto_peek and not self._pill_level_timer.isActive()
-                and self._point_on_surface(QCursor.pos()) and not self._is_fullscreen_app_active()):
+                and self._point_on_surface(QCursor.pos())):
             if self.anim.state() == QPropertyAnimation.State.Running:
                 self._hover_peek_timer.start(70)
                 return
@@ -2680,7 +2658,6 @@ class DynamicNotchWindow(QWidget):
         super().changeEvent(event)
 
     def _transition_to(self, new_state: NotchState, target_tab: str = None, *, animate: bool = True):
-        self._hidden_for_fullscreen = False
         if self.state == new_state:
             if target_tab:
                 self._switch_to_tab_by_name(target_tab, animate=False)
@@ -2991,6 +2968,7 @@ class DynamicNotchWindow(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._ensure_topmost()
         self._sync_notch_shadow()
         self._sync_outside_click()
 

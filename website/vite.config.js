@@ -2,7 +2,7 @@ import { createReadStream, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv } from "vite";
 
-const releases = "https://github.com/antaripnandi/poppy/releases";
+const releases = "https://github.com/antaripnandi/poppy/releases/latest";
 const version = readFileSync(new URL("../core/__init__.py", import.meta.url), "utf8")
   .match(/^APP_VERSION = "(\d+\.\d+\.\d+)"$/m)?.[1];
 const filename = "Poppy-Setup-" + version + "-x64.exe";

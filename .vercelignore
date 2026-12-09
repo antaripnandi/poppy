@@ -1,0 +1,10 @@
+dist/
+build/
+.git/
+.pytest_cache/
+__pycache__/
+*.exe
+*.msix
+*.sha256
+website/node_modules/
+website/dist/

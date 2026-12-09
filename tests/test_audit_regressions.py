@@ -492,50 +492,40 @@ def test_storage_dpapi_roundtrip_and_settings_refresh_displays(audit_app, monkey
     settings.close()
 
 
-def test_fullscreen_detection_ignores_non_fullscreen_quns_busy(monkeypatch):
-    import os
+def test_notch_stays_topmost_instead_of_hiding_in_fullscreen(monkeypatch):
+    calls = []
 
-    scenario = {"state": 2, "pid": os.getpid() + 100, "cls": "Chrome_WidgetWin_1", "rect": (100, 100, 1200, 800)}
-
-    def fake_query_state(state_ptr):
-        state_ptr._obj.value = scenario["state"]
-        return 0
-
-    def fake_thread_pid(_hwnd, pid_ptr):
-        pid_ptr._obj.value = scenario["pid"]
+    def fake_set_window_pos(hwnd, insert_after, x, y, cx, cy, flags):
+        calls.append((hwnd.value, insert_after.value, x, y, cx, cy, flags))
         return 1
 
-    def fake_class_name(_hwnd, buf, _size):
-        buf.value = scenario["cls"]
-        return len(scenario["cls"])
-
-    def fake_window_rect(_hwnd, rect_ptr):
-        rect = rect_ptr._obj
-        rect.left, rect.top, rect.right, rect.bottom = scenario["rect"]
-        return 1
-
-    def fake_monitor_info(_mon, info_ptr):
-        mon = info_ptr._obj.rcMonitor
-        mon.left, mon.top, mon.right, mon.bottom = (0, 0, 1920, 1080)
-        return 1
-
+    popup_holder = {"popup": None}
     monkeypatch.setattr(window.QApplication, "platformName", staticmethod(lambda: "windows"))
-    monkeypatch.setattr(window.ctypes.windll.shell32, "SHQueryUserNotificationState", fake_query_state)
-    monkeypatch.setattr(window.ctypes.windll.user32, "GetForegroundWindow", lambda: 12345)
-    monkeypatch.setattr(window.ctypes.windll.user32, "GetWindowThreadProcessId", fake_thread_pid)
-    monkeypatch.setattr(window.ctypes.windll.user32, "GetClassNameW", fake_class_name)
-    monkeypatch.setattr(window.ctypes.windll.user32, "GetWindowRect", fake_window_rect)
-    monkeypatch.setattr(window.ctypes.windll.user32, "MonitorFromWindow", lambda _hwnd, _flags: 67890)
-    monkeypatch.setattr(window.ctypes.windll.user32, "GetMonitorInfoW", fake_monitor_info)
+    monkeypatch.setattr(window.QApplication, "activePopupWidget", staticmethod(lambda: popup_holder["popup"]))
+    monkeypatch.setattr(window.ctypes.windll.user32, "SetWindowPos", fake_set_window_pos)
 
-    dummy = SimpleNamespace()
-    assert window.DynamicNotchWindow._is_fullscreen_app_active(dummy) is False
-    scenario.update({"cls": "Progman", "rect": (0, 0, 1920, 1080)})
-    assert window.DynamicNotchWindow._is_fullscreen_app_active(dummy) is False
-    scenario["cls"] = "Chrome_WidgetWin_1"
-    assert window.DynamicNotchWindow._is_fullscreen_app_active(dummy) is True
-    scenario.update({"state": 3, "rect": (100, 100, 1200, 800)})
-    assert window.DynamicNotchWindow._is_fullscreen_app_active(dummy) is True
+    dummy = SimpleNamespace(
+        isVisible=lambda: True,
+        _shutting_down=False,
+        winId=lambda: 12345,
+    )
+    window.DynamicNotchWindow._ensure_topmost(dummy)
+    assert calls == [(12345, window.wintypes.HWND(-1).value, 0, 0, 0, 0, 0x0013)]
+
+    calls.clear()
+    dummy.isVisible = lambda: False
+    window.DynamicNotchWindow._ensure_topmost(dummy)
+    assert calls == []
+
+    dummy.isVisible = lambda: True
+    dummy._shutting_down = True
+    window.DynamicNotchWindow._ensure_topmost(dummy)
+    assert calls == []
+
+    dummy._shutting_down = False
+    popup_holder["popup"] = object()
+    window.DynamicNotchWindow._ensure_topmost(dummy)
+    assert calls == []
 
 
 def test_diagnostics_logs_poppy_hierarchy_and_redacts_tool_fields(monkeypatch):
