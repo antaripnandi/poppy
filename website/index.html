@@ -46,6 +46,7 @@
       </div>
       <p data-intro-step>A notch for Windows that brings music, voice typing, and your everyday tools within reach.</p>
     </section>
+
     <section class="tour" id="tour" aria-label="Poppy walkthrough">
       <div class="tour-stage">
         <figure class="tour-screen" data-reveal>
@@ -62,56 +63,312 @@
             <div class="wheel-inner">
               <nav class="chapters" aria-label="Walkthrough chapters"></nav>
               <span class="wheel-marker" aria-hidden="true"></span>
-              <input class="scrubber" type="range" min="0" max="39" step="0.05" value="0" aria-label="Walkthrough position">
+              <input class="scrubber" type="range" min="0" max="41.5" step="0.05" value="0" aria-label="Walkthrough position">
             </div>
           </div>
           <div class="chapter-description">
             <h2 id="chapter-name">Home</h2>
-            <p id="chapter-detail">Open the notch for playback, device status, and quick controls.</p>
+            <p id="chapter-detail">Open quick controls, turn down Spotify on its own, and see your screen time.</p>
           </div>
         </div>
       </div>
     </section>
+
     <section class="features" id="features" aria-labelledby="features-title">
-      <h2 id="features-title" data-reveal data-scramble>Small tools, close at hand.</h2>
-      <div class="feature-grid">
-        <a data-reveal class="feature-card feature-voice" href="#voice" aria-labelledby="feature-voice-title">
-          <div class="feature-content">
-            <div class="feature-visual"><img src="./assets/app-voice-caption.webp" width="292" height="92" loading="lazy" alt="Poppy’s voice pill showing the Roman Hindi caption kal subah nau baje milte hain."></div>
-            <div class="feature-caption"><h3 id="feature-voice-title" data-scramble>Say it in Roman Hindi</h3><p>Dictate in English or Hindi and keep Hindi in Roman letters.</p></div>
-          </div>
-        </a>
-        <a data-reveal class="feature-card feature-music" href="#music" aria-labelledby="feature-music-title">
-          <div class="feature-content">
-            <div class="feature-visual">
-              <img src="./assets/app-music-lyrics.webp" width="780" height="506" loading="lazy"
-                alt="Poppy’s Music tab with Morning Blue playing on the left and the current lyric highlighted on the right">
-            </div>
-            <div class="feature-caption"><h3 id="feature-music-title" data-scramble>Catch that lyric</h3><p>Keep playback controls and lyrics at the top of your screen.</p></div>
-          </div>
-        </a>
-        <a data-reveal class="feature-card feature-notes" href="#notes" aria-labelledby="feature-notes-title">
-          <div class="feature-content">
-            <div class="feature-visual"><img src="./assets/app-pinned-note.webp" width="320" height="280" loading="lazy" alt="A Poppy sticky note floating on the desktop"></div>
-            <div class="feature-caption"><h3 id="feature-notes-title" data-scramble>Leave yourself a note</h3><p>Keep a copy of your notes visible while you work.</p></div>
-          </div>
-        </a>
-        <a data-reveal class="feature-card feature-shelf" href="#shelf" aria-labelledby="feature-shelf-title">
-          <div class="feature-content">
-            <div class="feature-visual"><img src="./assets/app-shelf.webp" width="780" height="506" loading="lazy"
-              alt="Poppy’s Shelf tab with four files and actions to pin, open, or copy them"></div>
-            <div class="feature-caption"><h3 id="feature-shelf-title" data-scramble>Keep a screenshot in sight</h3><p>Drop files here for later or pin an image on your desktop.</p></div>
-          </div>
-        </a>
-        <a data-reveal class="feature-card feature-clipboard" href="#clipboard" aria-labelledby="feature-clipboard-title">
-          <div class="feature-content">
-            <div class="feature-visual"><img src="./assets/app-clipboard.webp" width="780" height="506" loading="lazy"
-              alt="Poppy’s Clipboard tab listing recently copied snippets"></div>
-            <div class="feature-caption"><h3 id="feature-clipboard-title" data-scramble>Find what you copied</h3><p>Find and copy text or screenshots you’ve used recently.</p></div>
-          </div>
-        </a>
+      <div class="features-header" data-reveal>
+        <h2 id="features-title" data-scramble>Every tool, close at hand.</h2>
+        <p>Scroll through each live capture from Poppy on Windows. Unmute any demo to hear it with sound.</p>
       </div>
+
+      <article class="feature-stage" id="music" data-feature-stage>
+        <div class="feature-stage-title" data-title-stage>
+          <div class="feature-stage-title-inner">
+            <h3 data-title-reveal>Music &amp; Mixer</h3>
+          </div>
+        </div>
+        <div class="feature-stage-dwell" data-feature-dwell>
+          <div class="feature-stage-sticky">
+            <div class="feature-card-shell">
+              <div class="feature-showcase-card" data-tilt-card>
+                <div class="feature-copy">
+                  <h4>Control playback, per-app volume, and live lyrics</h4>
+                  <p>Hover the top pill for the compact player, open App mixer to turn down Spotify on its own, or switch to Music for word-by-word synced lyrics.</p>
+                  <ul class="feature-tags" aria-label="Highlights">
+                    <li>Hover player</li>
+                    <li>App mixer</li>
+                    <li>Synced lyrics</li>
+                  </ul>
+                </div>
+                <div class="feature-media">
+                  <figure class="demo-frame">
+                    <video class="demo-video" src="./assets/feature-music.mp4" poster="./assets/feature-music-poster.webp"
+                      width="1280" height="724" preload="metadata" muted loop playsinline controls
+                      aria-label="Demo of Poppy hover player, Spotify per-app volume slider, and synced lyrics">
+                      <a href="./assets/feature-music.mp4">Open Music demo video</a>
+                    </video>
+                    <button class="video-surface" type="button" aria-label="Pause Music and Mixer demo" hidden></button>
+                    <button class="sound-toggle" type="button" aria-pressed="false" aria-label="Unmute Music and Mixer demo" hidden>
+                      <svg class="icon-sound-off" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <line x1="23" y1="9" x2="17" y2="15"/>
+                        <line x1="17" y1="9" x2="23" y2="15"/>
+                      </svg>
+                      <svg class="icon-sound-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                      </svg>
+                      <span>Sound</span>
+                    </button>
+                  </figure>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="feature-stage" id="voice" data-feature-stage>
+        <div class="feature-stage-title" data-title-stage>
+          <div class="feature-stage-title-inner">
+            <h3 data-title-reveal>Voice Typing</h3>
+          </div>
+        </div>
+        <div class="feature-stage-dwell" data-feature-dwell>
+          <div class="feature-stage-sticky">
+            <div class="feature-card-shell">
+              <div class="feature-showcase-card" data-tilt-card>
+                <div class="feature-copy">
+                  <h4>Dictate naturally in English or Roman Hindi</h4>
+                  <p>Click the microphone in Poppy to dictate with live captions and a voice-reactive equalizer, then paste straight into your draft.</p>
+                  <ul class="feature-tags" aria-label="Highlights">
+                    <li>Ctrl + Alt + D</li>
+                    <li>Roman Hindi</li>
+                    <li>Auto paste</li>
+                  </ul>
+                </div>
+                <div class="feature-media">
+                  <figure class="demo-frame">
+                    <video class="demo-video" src="./assets/feature-voice.mp4" poster="./assets/feature-voice-poster.webp"
+                      width="1280" height="724" preload="metadata" muted loop playsinline controls
+                      aria-label="Demo of Poppy voice typing with live captions and bilingual English and Roman Hindi speech">
+                      <a href="./assets/feature-voice.mp4">Open Voice Typing demo video</a>
+                    </video>
+                    <button class="video-surface" type="button" aria-label="Pause Voice Typing demo" hidden></button>
+                    <button class="sound-toggle" type="button" aria-pressed="false" aria-label="Unmute Voice Typing demo" hidden>
+                      <svg class="icon-sound-off" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <line x1="23" y1="9" x2="17" y2="15"/>
+                        <line x1="17" y1="9" x2="23" y2="15"/>
+                      </svg>
+                      <svg class="icon-sound-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                      </svg>
+                      <span>Sound</span>
+                    </button>
+                  </figure>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="feature-stage" id="home" data-feature-stage>
+        <div class="feature-stage-title" data-title-stage>
+          <div class="feature-stage-title-inner">
+            <h3 data-title-reveal>Home &amp; Screen Time</h3>
+          </div>
+        </div>
+        <div class="feature-stage-dwell" data-feature-dwell>
+          <div class="feature-stage-sticky">
+            <div class="feature-card-shell">
+              <div class="feature-showcase-card" data-tilt-card>
+                <div class="feature-copy">
+                  <h4>Your dashboard and daily app time in one place</h4>
+                  <p>Click the notch to expand Home symmetrically from the center: clock, CPU, GPU, memory, battery, system sliders, and ranked Screen Time below.</p>
+                  <ul class="feature-tags" aria-label="Highlights">
+                    <li>Hardware gauges</li>
+                    <li>Quick toggles</li>
+                    <li>Local screen time</li>
+                  </ul>
+                </div>
+                <div class="feature-media">
+                  <figure class="demo-frame">
+                    <video class="demo-video" src="./assets/feature-home.mp4" poster="./assets/feature-home-poster.webp"
+                      width="1280" height="724" preload="metadata" muted loop playsinline controls
+                      aria-label="Demo of Poppy Home dashboard expanding and scrolling to Screen Time">
+                      <a href="./assets/feature-home.mp4">Open Home demo video</a>
+                    </video>
+                    <button class="video-surface" type="button" aria-label="Pause Home demo" hidden></button>
+                    <button class="sound-toggle" type="button" aria-pressed="false" aria-label="Unmute Home demo" hidden>
+                      <svg class="icon-sound-off" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <line x1="23" y1="9" x2="17" y2="15"/>
+                        <line x1="17" y1="9" x2="23" y2="15"/>
+                      </svg>
+                      <svg class="icon-sound-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                      </svg>
+                      <span>Sound</span>
+                    </button>
+                  </figure>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="feature-stage" id="shelf" data-feature-stage>
+        <div class="feature-stage-title" data-title-stage>
+          <div class="feature-stage-title-inner">
+            <h3 data-title-reveal>Drop Shelf</h3>
+          </div>
+        </div>
+        <div class="feature-stage-dwell" data-feature-dwell>
+          <div class="feature-stage-sticky">
+            <div class="feature-card-shell">
+              <div class="feature-showcase-card" data-tilt-card>
+                <div class="feature-copy">
+                  <h4>Stage files or pin a screenshot above your work</h4>
+                  <p>Drop files onto the pill to hold them on the Shelf, drag them into other apps later, or pin any image as an always-on-top reference window.</p>
+                  <ul class="feature-tags" aria-label="Highlights">
+                    <li>Drag to any app</li>
+                    <li>Pin screenshots</li>
+                    <li>Zoomable viewer</li>
+                  </ul>
+                </div>
+                <div class="feature-media">
+                  <figure class="demo-frame">
+                    <video class="demo-video" src="./assets/feature-shelf.mp4" poster="./assets/feature-shelf-poster.webp"
+                      width="1280" height="724" preload="metadata" muted loop playsinline controls
+                      aria-label="Demo of Poppy Drop Shelf pinning a screenshot onto the desktop">
+                      <a href="./assets/feature-shelf.mp4">Open Shelf demo video</a>
+                    </video>
+                    <button class="video-surface" type="button" aria-label="Pause Drop Shelf demo" hidden></button>
+                    <button class="sound-toggle" type="button" aria-pressed="false" aria-label="Unmute Drop Shelf demo" hidden>
+                      <svg class="icon-sound-off" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <line x1="23" y1="9" x2="17" y2="15"/>
+                        <line x1="17" y1="9" x2="23" y2="15"/>
+                      </svg>
+                      <svg class="icon-sound-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                      </svg>
+                      <span>Sound</span>
+                    </button>
+                  </figure>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="feature-stage" id="notes" data-feature-stage>
+        <div class="feature-stage-title" data-title-stage>
+          <div class="feature-stage-title-inner">
+            <h3 data-title-reveal>Floating Notes</h3>
+          </div>
+        </div>
+        <div class="feature-stage-dwell" data-feature-dwell>
+          <div class="feature-stage-sticky">
+            <div class="feature-card-shell">
+              <div class="feature-showcase-card" data-tilt-card>
+                <div class="feature-copy">
+                  <h4>Jot it down or pop out a floating copy</h4>
+                  <p>Keep a quiet plain-text scratchpad inside the notch, then tear off a standalone sticky note that stays saved and visible while you work.</p>
+                  <ul class="feature-tags" aria-label="Highlights">
+                    <li>Plain-text scratchpad</li>
+                    <li>Floating copy</li>
+                    <li>Saved notes</li>
+                  </ul>
+                </div>
+                <div class="feature-media">
+                  <figure class="demo-frame">
+                    <video class="demo-video" src="./assets/feature-notes.mp4" poster="./assets/feature-notes-poster.webp"
+                      width="1280" height="724" preload="metadata" muted loop playsinline controls
+                      aria-label="Demo of Poppy Notes popping out a floating sticky note onto the desktop">
+                      <a href="./assets/feature-notes.mp4">Open Notes demo video</a>
+                    </video>
+                    <button class="video-surface" type="button" aria-label="Pause Floating Notes demo" hidden></button>
+                    <button class="sound-toggle" type="button" aria-pressed="false" aria-label="Unmute Floating Notes demo" hidden>
+                      <svg class="icon-sound-off" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <line x1="23" y1="9" x2="17" y2="15"/>
+                        <line x1="17" y1="9" x2="23" y2="15"/>
+                      </svg>
+                      <svg class="icon-sound-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                      </svg>
+                      <span>Sound</span>
+                    </button>
+                  </figure>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="feature-stage" id="workspace" data-feature-stage>
+        <div class="feature-stage-title" data-title-stage>
+          <div class="feature-stage-title-inner">
+            <h3 data-title-reveal>Everyday Tabs</h3>
+          </div>
+        </div>
+        <div class="feature-stage-dwell" data-feature-dwell>
+          <div class="feature-stage-sticky">
+            <div class="feature-card-shell">
+              <div class="feature-showcase-card" data-tilt-card>
+                <div class="feature-copy">
+                  <h4>Clipboard, Timer, Calendar, Docs, and Desktops</h4>
+                  <p>Copy clean links, pop out a floating focus timer, check your agenda, convert text to PDF, and switch virtual desktops.</p>
+                  <ul class="feature-tags" aria-label="Highlights">
+                    <li>Clipboard history</li>
+                    <li>Focus timer</li>
+                    <li>Virtual desktops</li>
+                  </ul>
+                </div>
+                <div class="feature-media">
+                  <figure class="demo-frame">
+                    <video class="demo-video" src="./assets/feature-workspace.mp4" poster="./assets/feature-workspace-poster.webp"
+                      width="1280" height="724" preload="metadata" muted loop playsinline controls
+                      aria-label="Demo of Poppy Clipboard, Timer, Calendar, Docs, and Desktops tabs">
+                      <a href="./assets/feature-workspace.mp4">Open Everyday Tabs demo video</a>
+                    </video>
+                    <button class="video-surface" type="button" aria-label="Pause Everyday Tabs demo" hidden></button>
+                    <button class="sound-toggle" type="button" aria-pressed="false" aria-label="Unmute Everyday Tabs demo" hidden>
+                      <svg class="icon-sound-off" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <line x1="23" y1="9" x2="17" y2="15"/>
+                        <line x1="17" y1="9" x2="23" y2="15"/>
+                      </svg>
+                      <svg class="icon-sound-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                      </svg>
+                      <span>Sound</span>
+                    </button>
+                  </figure>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
     </section>
+
     <section class="closing" data-reveal aria-labelledby="closing-title">
       <img src="./assets/poppy.png" width="48" height="48" alt="">
       <h2 id="closing-title" data-scramble>Poppy for Windows.</h2>
@@ -132,7 +389,7 @@
           <span>GitHub (.exe)</span>
         </a>
       </div>
-      <p>Free and open source · Signed Microsoft Store build or standalone .exe · Everything stays on your PC__INSTALLER_NOTE__</p>
+      <p>Free and open source. Signed Microsoft Store build or standalone .exe. Everything stays on your PC.__INSTALLER_NOTE__</p>
     </section>
   </main>
   <footer class="site-footer" data-reveal>
@@ -143,7 +400,7 @@
       <a href="https://github.com/antaripnandi/poppy/blob/main/LICENSE">MIT License</a>
       <a href="/privacy">Privacy Policy</a>
     </nav>
-    <p class="credit"><a href="https://www.joshwoodward.com/song/MorningBlue">“Morning Blue” lyrics</a> by Josh Woodward, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. <a href="https://commons.wikimedia.org/wiki/File:Josh_Wooward_-_The_Simple_Life.jpg">Cover art</a> resized, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>.</p>
+    <p class="credit"><a href="https://www.joshwoodward.com/song/MorningBlue">“Morning Blue” audio &amp; lyrics</a> by Josh Woodward, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. <a href="https://commons.wikimedia.org/wiki/File:Josh_Wooward_-_The_Simple_Life.jpg">Cover art</a> resized, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>.</p>
   </footer>
 </body>
 </html>
