@@ -5,6 +5,7 @@ Faithfully inspired by NotchX's official interface (home-v2.png, now-playing-v2.
 
 import os
 import ast
+import json
 import operator as op
 import time
 from PySide6.QtCore import Qt, Signal, QUrl, QMimeData, QTimer, QRect, QEvent
@@ -23,7 +24,7 @@ from poppy.ui.components import (
     ScreenTimeHomeWidget, CapsuleSlider, ScrollArea, PlaybackSlider
 )
 from poppy.ui.icons import Icons
-from poppy.core.storage import data_path, write_text
+from poppy.core.storage import data_path, write_text, write_json
 from poppy.core.lyrics_manager import LyricsManager
 
 
@@ -1462,6 +1463,46 @@ class BasicTimer(QWidget):
             self.toggle.setText(action)
             self.toggle_action_changed.emit(action)
 
+    def export_state(self) -> dict:
+        elapsed = self._elapsed if self._started is None else self._elapsed + self._clock() - self._started
+        if self._countdown:
+            limit = self.duration.value() * 60
+            elapsed = max(0.0, min(float(limit), elapsed))
+        else:
+            elapsed = max(0.0, elapsed)
+        return {
+            "duration": int(self.duration.value()),
+            "elapsed": round(elapsed, 2),
+        }
+
+    def restore_state(self, state: dict):
+        if not isinstance(state, dict):
+            return
+        self._started = None
+        self._ticker.stop()
+        if self._countdown and "duration" in state:
+            try:
+                mins = max(self.duration.minimum(), min(self.duration.maximum(), int(state["duration"])))
+                self.duration.blockSignals(True)
+                self.duration.setValue(mins)
+                self.duration.blockSignals(False)
+            except (TypeError, ValueError):
+                pass
+        self.duration.setEnabled(True)
+        try:
+            elapsed = max(0.0, float(state.get("elapsed", 0.0)))
+        except (TypeError, ValueError):
+            elapsed = 0.0
+        if self._countdown:
+            limit = float(self.duration.value() * 60)
+            elapsed = min(elapsed, limit)
+            has_progress = 0.0 < elapsed < limit
+        else:
+            has_progress = elapsed > 0.0
+        self._elapsed = elapsed
+        self._set_toggle_action("Resume" if has_progress else "Start")
+        self._update_time()
+
 
 class TimerPopout(QWidget):
     """A floating readout driven by the existing timer."""
@@ -1537,7 +1578,10 @@ class TimerTabView(QWidget):
         self._accent = accent
         self._popout = None
         self._popout_mode = 0
+        self._state_file = data_path("timer_state.json")
+        self._restoring_state = False
         self._init_ui()
+        self.load_state()
 
     def _init_ui(self):
         outer = QVBoxLayout(self)
@@ -1626,11 +1670,18 @@ class TimerTabView(QWidget):
         stats.setAlignment(Qt.AlignmentFlag.AlignCenter)
         stats.setSpacing(14)
         self.lbl_streak = QLabel("0 sessions completed")
-        self.lbl_daily = QLabel("0m this run")
+        self.lbl_daily = QLabel("0h 0m today")
         for label in (self.lbl_streak, self.lbl_daily):
             set_widget_style(label, "font-size: 11px; color: #929a97;")
             stats.addWidget(label)
         layout.addLayout(stats)
+        self.mode.currentIndexChanged.connect(self.save_state)
+        self.countdown.duration.valueChanged.connect(self.save_state)
+        self.countdown.toggle.clicked.connect(self.save_state)
+        self.countdown.finished.connect(self.save_state)
+        self.countdown.reset.clicked.connect(self.save_state)
+        self.stopwatch.toggle.clicked.connect(self.save_state)
+        self.stopwatch.reset.clicked.connect(self.save_state)
 
     def set_accent(self, accent: str):
         self._accent = accent
@@ -1679,6 +1730,40 @@ class TimerTabView(QWidget):
     def close_popout(self):
         if self._popout:
             self._popout.close()
+
+    def load_state(self):
+        try:
+            if not self._state_file.exists():
+                return
+            data = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        self._restoring_state = True
+        try:
+            mode_idx = data.get("mode")
+            if isinstance(mode_idx, int) and 0 <= mode_idx < self.mode.count():
+                self.mode.setCurrentIndex(mode_idx)
+            if isinstance(data.get("countdown"), dict):
+                self.countdown.restore_state(data["countdown"])
+            if isinstance(data.get("stopwatch"), dict):
+                self.stopwatch.restore_state(data["stopwatch"])
+        finally:
+            self._restoring_state = False
+
+    def save_state(self, *_args):
+        if getattr(self, "_restoring_state", False):
+            return
+        try:
+            payload = {
+                "mode": self.mode.currentIndex(),
+                "countdown": self.countdown.export_state(),
+                "stopwatch": self.stopwatch.export_state(),
+            }
+            write_json(self._state_file, payload)
+        except Exception:
+            pass
 
 
 

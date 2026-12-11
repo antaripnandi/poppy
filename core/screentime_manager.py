@@ -294,10 +294,10 @@ class ScreenTimeManager(QObject):
                 "updated_at": datetime.datetime.now().isoformat()
             }
 
-            # Keep only last 14 days of history to avoid growth
-            if len(data) > 14:
+            # Keep up to 90 days of history for in-app stats
+            if len(data) > 90:
                 sorted_keys = sorted(data.keys())
-                for k in sorted_keys[:-14]:
+                for k in sorted_keys[:-90]:
                     del data[k]
 
             write_json(self._cache_file, data)

@@ -1377,3 +1377,102 @@ def test_computer_use_media_close_and_repeat_warning(audit_app, monkeypatch):
     assert "warning" in states[2]
     assert media_calls == [("pause", "Spotify")]
     assert closed == [("Spotify", fg)]
+
+
+def test_pomodoro_persists_sessions_totals_and_active_timer():
+    import datetime
+    from poppy.core.pomodoro import PomodoroManager, PomoState
+
+    now = [100.0]
+    today = [datetime.date(2026, 12, 11)]
+    pomo = PomodoroManager(work_duration=25, break_duration=5, clock=lambda: now[0], today_fn=lambda: today[0])
+    pomo.sound_enabled = False
+    pomo.start()
+    now[0] = 125.0
+    pomo._tick()  # completes focus sprint #1 -> short_break (5s)
+
+    assert pomo.completed_cycles == 1
+    assert pomo.completed_focus_seconds == 25
+    assert pomo.state == PomoState.SHORT_BREAK
+
+    now[0] = 127.0  # 3s remaining in break while still running
+    pomo.close()
+
+    # Re-instantiate with the same POPPY_DATA_DIR to simulate app restart
+    restored = PomodoroManager(work_duration=25, break_duration=5, clock=lambda: now[0], today_fn=lambda: today[0])
+    assert restored.completed_cycles == 1
+    assert restored.completed_focus_seconds == 25
+    assert restored.state == PomoState.SHORT_BREAK
+    assert restored.remaining_seconds == 3
+    assert restored.is_running is False
+
+    stats = restored.get_stats()
+    assert stats["today"]["completed_cycles"] == 1
+    assert stats["today"]["focus_seconds"] == 25
+    assert stats["totals"]["completed_cycles"] == 1
+    assert stats["totals"]["focus_seconds"] == 25
+    assert len(stats["sessions"]) == 1
+    assert stats["sessions"][0]["phase"] == "focus"
+    assert stats["sessions"][0]["completed"] is True
+
+    # Resuming continues from the restored remaining seconds
+    restored.resume()
+    assert restored.is_running is True
+    now[0] = 130.0
+    restored._tick()
+    assert restored.state == PomoState.WORKING
+    assert restored.get_stats()["totals"]["break_seconds"] == 5
+
+
+def test_pomodoro_rolls_over_today_while_keeping_history():
+    import datetime
+    from poppy.core.pomodoro import PomodoroManager
+
+    now = [0.0]
+    today = [datetime.date(2026, 12, 11)]
+    pomo = PomodoroManager(work_duration=10, break_duration=5, clock=lambda: now[0], today_fn=lambda: today[0])
+    pomo.sound_enabled = False
+    pomo.start()
+    now[0] = 10.0
+    pomo._tick()
+    pomo.close()
+
+    # Next day startup resets daily counters while preserving days + lifetime totals
+    today[0] = datetime.date(2026, 12, 12)
+    next_day = PomodoroManager(work_duration=10, break_duration=5, clock=lambda: now[0], today_fn=lambda: today[0])
+    assert next_day.completed_cycles == 0
+    assert next_day.completed_focus_seconds == 0
+    stats = next_day.get_stats()
+    assert stats["days"]["2026-12-11"]["completed_cycles"] == 1
+    assert stats["totals"]["completed_cycles"] == 1
+    assert stats["totals"]["focus_seconds"] == 10
+
+
+def test_timer_tab_persists_mode_countdown_and_stopwatch():
+    from poppy.ui.views import TimerTabView
+
+    now = [50.0]
+    tab = TimerTabView()
+    tab.countdown._clock = lambda: now[0]
+    tab.stopwatch._clock = lambda: now[0]
+
+    tab.mode.setCurrentIndex(1)
+    tab.countdown.duration.setValue(12)
+    tab.countdown.toggle.click()
+    now[0] = 55.0
+    tab.countdown.toggle.click()  # pause after 5s -> 11:55 remaining
+
+    tab.stopwatch.toggle.click()
+    now[0] = 65.0
+    tab.stopwatch.toggle.click()  # pause at 00:10
+    tab.save_state()
+    tab.close()
+
+    reloaded = TimerTabView()
+    assert reloaded.mode.currentIndex() == 1
+    assert reloaded.countdown.duration.value() == 12
+    assert reloaded.countdown.readout.text() == "11:55"
+    assert reloaded.countdown.toggle.text() == "Resume"
+    assert reloaded.stopwatch.readout.text() == "00:10"
+    assert reloaded.stopwatch.toggle.text() == "Resume"
+    reloaded.close()

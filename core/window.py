@@ -410,7 +410,7 @@ class DynamicNotchWindow(QWidget):
         self._commands_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Space"), self)
         self._commands_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         self._commands_shortcut.activated.connect(self.open_commands)
-        self.pomodoro._emit_update()
+        self.pomodoro.emit_state()
 
         # Start background workers
         self.media_manager.start()
@@ -1925,7 +1925,7 @@ class DynamicNotchWindow(QWidget):
         cycles = self.pomodoro.completed_cycles
         self.tab_timer.lbl_streak.setText(f"{cycles} session{'s' if cycles != 1 else ''} completed")
         mins = self.pomodoro.completed_focus_seconds // 60
-        self.tab_timer.lbl_daily.setText(f"{mins // 60}h {mins % 60}m this run")
+        self.tab_timer.lbl_daily.setText(f"{mins // 60}h {mins % 60}m today")
 
     def _on_media_changed(self, data: dict):
         fields = ("index", "source_app", "display_name", "title", "artist", "album", "thumbnail_bytes", "can_seek")
@@ -3326,6 +3326,8 @@ class DynamicNotchWindow(QWidget):
                 event.ignore()
                 return
         self._shutting_down = True
+        self.pomodoro.close()
+        self.tab_timer.save_state()
         self.tab_timer.close_popout()
         self._sync_outside_click(stop=True)
         self._stop_system_level_controls()
