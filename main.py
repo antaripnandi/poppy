@@ -181,7 +181,7 @@ def main():
     if config.get("setup_completed") is False:
         QTimer.singleShot(250, lambda: notch.open_settings("Voice typing", first_run=True))
     def activate_notch():
-        notch._hidden_for_fullscreen = False
+        notch._hidden_for_game = False
         notch.show()
         notch.raise_()
         notch.activateWindow()

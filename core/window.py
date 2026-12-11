@@ -84,6 +84,85 @@ class NotchState(Enum):
     EXPANDED = "expanded"
 
 
+_NON_GAME_EXES = frozenset({
+    "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe",
+    "vivaldi.exe", "arc.exe", "zen.exe", "waterfox.exe", "librewolf.exe",
+    "vlc.exe", "mpv.exe", "mpc-hc64.exe", "mpc-hc.exe", "potplayermini64.exe",
+    "wmplayer.exe", "video.ui.exe", "code.exe", "cursor.exe", "windsurf.exe",
+    "antigravity.exe", "devenv.exe", "idea64.exe", "pycharm64.exe",
+    "windowsterminal.exe", "wt.exe", "powerpnt.exe", "winword.exe", "excel.exe",
+    "mspaint.exe", "figma.exe", "obs64.exe", "discord.exe", "explorer.exe",
+    "applicationframehost.exe", "mstsc.exe",
+})
+_SHELL_WINDOW_CLASSES = frozenset({
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+})
+_GAME_WINDOW_CLASSES = frozenset({
+    "unrealwindow", "launchunrealuwindowsclient", "unitywndclass", "sdl_app",
+    "valve001", "riotwindowclass", "tankwindowclass", "respawn001", "grcwindow",
+    "glfw30", "lwjgl", "cryengine", "frostbite", "direct3dwindowclass",
+    "d3dproxywindow",
+})
+_GAME_PATH_MARKERS = (
+    "\\steamapps\\common\\", "\\riot games\\", "\\epic games\\", "\\xboxgames\\",
+    "\\gog galaxy\\games\\", "\\ubisoft game launcher\\", "\\ea games\\",
+    "\\origin games\\", "\\battle.net\\",
+)
+_GAME_EXE_SUFFIXES = ("-win64-shipping.exe", "-win32-shipping.exe")
+_KNOWN_GAME_EXES = frozenset({
+    "valorant-win64-shipping.exe", "valorant.exe", "cs2.exe", "csgo.exe",
+    "dota2.exe", "league of legends.exe", "overwatch.exe", "r5apex.exe",
+    "fortniteclient-win64-shipping.exe", "gta5.exe", "rdr2.exe", "eldenring.exe",
+    "robloxplayerbeta.exe", "minecraft.windows.exe", "cod.exe",
+    "marvel-win64-shipping.exe", "tslgame.exe",
+})
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def _query_process_image_path(pid: int) -> str:
+    """Resolve the image path using limited access so anti-cheat processes succeed."""
+    if not pid:
+        return ""
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    except Exception:
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _classify_fullscreen_game(class_name: str, exe_path: str, quns_state: int) -> bool:
+    """Distinguish fullscreen games from regular fullscreen apps like browsers or editors."""
+    exe_lower = (exe_path or "").lower()
+    exe_name = os.path.basename(exe_lower)
+    if exe_name in _NON_GAME_EXES:
+        return False
+    if (class_name or "").lower() in _GAME_WINDOW_CLASSES:
+        return True
+    if exe_name in _KNOWN_GAME_EXES or exe_name.endswith(_GAME_EXE_SUFFIXES):
+        return True
+    if any(marker in exe_lower for marker in _GAME_PATH_MARKERS):
+        return True
+    # QUNS_RUNNING_D3D_FULL_SCREEN (3) signals exclusive D3D fullscreen for unclassified processes.
+    return quns_state == 3
+
+
 class FloatingTabDialog(QDialog):
     """A detached tab with a close button and frameless window edges."""
 
@@ -244,6 +323,7 @@ class DynamicNotchWindow(QWidget):
         self.clip_mgr = ClipboardHistoryManager(parent=self)
         self._is_pinned = False
         self._is_screen_shielded = False
+        self._hidden_for_game = False
         self._notch_shadow = None
         self._annotation_overlay = None
         self._floating_windows = []
@@ -309,6 +389,10 @@ class DynamicNotchWindow(QWidget):
         self._sys_timer.setInterval(2000)
         self._sys_timer.timeout.connect(lambda: self._update_system_metrics(visible_only=True))
 
+        self._game_mode_timer = QTimer(self)
+        self._game_mode_timer.setInterval(500)
+        self._game_mode_timer.timeout.connect(self._sync_game_mode)
+
         self._clock_timer = QTimer(self)
         self._clock_timer.setSingleShot(True)
         self._clock_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -335,6 +419,7 @@ class DynamicNotchWindow(QWidget):
             self.screenshot_watcher.start()
         self.weather_manager.start()
         self._sys_timer.start()
+        self._game_mode_timer.start()
 
         # Apply initial collapsed geometry
         self._apply_geometry_for_state(NotchState.COLLAPSED, animate=False)
@@ -964,6 +1049,8 @@ class DynamicNotchWindow(QWidget):
         self.trigger_island("Screen time goal reached", f"You've used {goal_hours:g} {unit} today.")
 
     def _alerts_allowed(self):
+        if getattr(self, "_hidden_for_game", False):
+            return False
         preferences = self.config.get("notifications", {})
         quiet = preferences.get("mute_in_focus", True) and self.pomodoro.is_running and self.pomodoro.state.value == "focus"
         return preferences.get("enabled", True) and not quiet
@@ -1053,10 +1140,91 @@ class DynamicNotchWindow(QWidget):
             remaining_ms += (59 - now.second) * 1000
         self._clock_timer.start(remaining_ms)
 
+    def _is_fullscreen_game_active(self) -> bool:
+        if QApplication.platformName() != "windows" or self._shutting_down:
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            fg = user32.GetForegroundWindow()
+            if not fg:
+                return False
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+            if pid.value == os.getpid():
+                return False
+            if not user32.IsWindowVisible(fg) or user32.IsIconic(fg):
+                return False
+
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(fg, cls_buf, len(cls_buf))
+            class_name = cls_buf.value
+            if class_name in _SHELL_WINDOW_CLASSES:
+                return False
+
+            fg_mon = user32.MonitorFromWindow(fg, 2)
+            own_mon = user32.MonitorFromWindow(wintypes.HWND(int(self.winId())), 2)
+            if fg_mon and own_mon and fg_mon != own_mon:
+                return False
+
+            fg_rect = wintypes.RECT()
+            if not user32.GetWindowRect(fg, ctypes.byref(fg_rect)):
+                return False
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if not fg_mon or not user32.GetMonitorInfoW(fg_mon, ctypes.byref(mi)):
+                return False
+            mon = mi.rcMonitor
+            covers_monitor = (
+                fg_rect.left <= mon.left + 2
+                and fg_rect.top <= mon.top + 2
+                and fg_rect.right >= mon.right - 2
+                and fg_rect.bottom >= mon.bottom - 2
+            )
+            if not covers_monitor:
+                return False
+
+            exe_path = _query_process_image_path(pid.value)
+            quns_state = ctypes.c_int(0)
+            try:
+                if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(quns_state)) != 0:
+                    quns_state.value = 0
+            except Exception:
+                quns_state.value = 0
+            return _classify_fullscreen_game(class_name, exe_path, quns_state.value)
+        except Exception:
+            return False
+
+    def _sync_game_mode(self) -> None:
+        if self._shutting_down:
+            return
+        if self._is_fullscreen_game_active():
+            if not self._hidden_for_game:
+                self._hidden_for_game = True
+                for timer in (
+                    self._hover_peek_timer, self._leave_timer, self._peek_presence_timer,
+                    self._island_timer, self._pill_level_timer,
+                ):
+                    timer.stop()
+                if self.peek_volume_menu.isVisible():
+                    self.peek_volume_menu.hide()
+                if self._app_mixer and self._app_mixer.isVisible():
+                    self._app_mixer.hide()
+                if self.state != NotchState.COLLAPSED:
+                    self._transition_to(NotchState.COLLAPSED, animate=False)
+                if self.isVisible():
+                    self.hide()
+            return
+        if self._hidden_for_game:
+            self._hidden_for_game = False
+            if not self.isVisible():
+                self.show()
+        self._ensure_topmost()
+
     def _ensure_topmost(self) -> None:
         if (QApplication.platformName() != "windows"
                 or not self.isVisible()
                 or self._shutting_down
+                or getattr(self, "_hidden_for_game", False)
                 or QApplication.activePopupWidget() is not None):
             return
         try:
@@ -1197,6 +1365,8 @@ class DynamicNotchWindow(QWidget):
         return super().nativeEvent(event_type, message)
 
     def _can_show_pill_level(self):
+        if getattr(self, "_hidden_for_game", False):
+            return False
         if not self.config.get("notch", {}).get("pill_levels", True) or not self.isVisible():
             return False
         return self.state == NotchState.COLLAPSED or (
@@ -2410,6 +2580,9 @@ class DynamicNotchWindow(QWidget):
 
     # --- Mouse & State Transitions ---
     def enterEvent(self, event):
+        if getattr(self, "_hidden_for_game", False):
+            event.ignore()
+            return
         self._leave_timer.stop()
         if self.state == NotchState.ISLAND and self._point_on_surface(QCursor.pos()):
             self._island_timer.stop()
@@ -2439,6 +2612,8 @@ class DynamicNotchWindow(QWidget):
         super().leaveEvent(event)
 
     def _on_hover_peek_timeout(self):
+        if getattr(self, "_hidden_for_game", False):
+            return
         auto_peek = self.config.get("notch", {}).get("auto_hover_peek", True)
         if (self.state == NotchState.COLLAPSED and auto_peek and not self._pill_level_timer.isActive()
                 and self._point_on_surface(QCursor.pos())):
@@ -2488,6 +2663,9 @@ class DynamicNotchWindow(QWidget):
         return popup is not self.peek_volume_menu and self._owns_popup(popup)
 
     def mousePressEvent(self, event):
+        if getattr(self, "_hidden_for_game", False):
+            event.ignore()
+            return
         if not self._point_on_surface(event.globalPosition().toPoint()):
             event.ignore()
             return
@@ -2511,6 +2689,9 @@ class DynamicNotchWindow(QWidget):
         super().mousePressEvent(event)
 
     def wheelEvent(self, event):
+        if getattr(self, "_hidden_for_game", False):
+            event.ignore()
+            return
         if self.state in (NotchState.COLLAPSED, NotchState.PEEK):
             delta = event.angleDelta().y()
             phase = event.phase()
@@ -2658,6 +2839,8 @@ class DynamicNotchWindow(QWidget):
         super().changeEvent(event)
 
     def _transition_to(self, new_state: NotchState, target_tab: str = None, *, animate: bool = True):
+        if getattr(self, "_hidden_for_game", False) and new_state != NotchState.COLLAPSED:
+            return
         if self.state == new_state:
             if target_tab:
                 self._switch_to_tab_by_name(target_tab, animate=False)
@@ -3077,6 +3260,9 @@ class DynamicNotchWindow(QWidget):
 
     # --- Drag & Drop Handlers ---
     def dragEnterEvent(self, event):
+        if getattr(self, "_hidden_for_game", False):
+            event.ignore()
+            return
         if any(url.isLocalFile() for url in event.mimeData().urls()):
             event.acceptProposedAction()
             if self.state != NotchState.EXPANDED:

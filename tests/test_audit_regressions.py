@@ -523,9 +523,105 @@ def test_notch_stays_topmost_instead_of_hiding_in_fullscreen(monkeypatch):
     assert calls == []
 
     dummy._shutting_down = False
+    dummy._hidden_for_game = True
+    window.DynamicNotchWindow._ensure_topmost(dummy)
+    assert calls == []
+
+    dummy._hidden_for_game = False
     popup_holder["popup"] = object()
     window.DynamicNotchWindow._ensure_topmost(dummy)
     assert calls == []
+
+
+def test_classify_fullscreen_game_distinguishes_apps_and_games():
+    classify = window._classify_fullscreen_game
+    # Regular fullscreen apps must never hide Poppy, even if QUNS_RUNNING_D3D_FULL_SCREEN (3) is reported.
+    assert classify("Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe", 3) is False
+    assert classify("Chrome_WidgetWin_1", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", 2) is False
+    assert classify("Qt5QWindowIcon", r"C:\Program Files\VideoLAN\VLC\vlc.exe", 3) is False
+    assert classify("Chrome_WidgetWin_1", r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe", 2) is False
+
+    # Borderless and exclusive fullscreen games must hide/disable Poppy.
+    assert classify(
+        "UnrealWindow",
+        r"C:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe",
+        2,
+    ) is True
+    assert classify("UnityWndClass", r"C:\Games\Indie\MyGame.exe", 2) is True
+    assert classify("CustomEngineWnd", r"D:\SteamLibrary\steamapps\common\CS2\game\bin\win64\cs2.exe", 2) is True
+    assert classify("CustomD3DWnd", r"C:\Custom\UnknownGame.exe", 3) is True
+    assert classify("CustomAppWnd", r"C:\Program Files\SomeApp\app.exe", 2) is False
+
+
+def test_sync_game_mode_hides_disables_and_restores_notch():
+    events = []
+
+    class FakeTimer:
+        def __init__(self, name):
+            self.name = name
+
+        def stop(self):
+            events.append(("stop", self.name))
+
+    class FakePopup:
+        def __init__(self, name, visible=True):
+            self.name = name
+            self._visible = visible
+
+        def isVisible(self):
+            return self._visible
+
+        def hide(self):
+            self._visible = False
+            events.append(("hide_popup", self.name))
+
+    visible = [True]
+    game_active = [True]
+
+    dummy = SimpleNamespace(
+        _shutting_down=False,
+        _hidden_for_game=False,
+        state=window.NotchState.PEEK,
+        config={"notifications": {"enabled": True}, "notch": {"pill_levels": True}},
+        pomodoro=SimpleNamespace(is_running=False, state=SimpleNamespace(value="idle")),
+        _hover_peek_timer=FakeTimer("hover"),
+        _leave_timer=FakeTimer("leave"),
+        _peek_presence_timer=FakeTimer("presence"),
+        _island_timer=FakeTimer("island"),
+        _pill_level_timer=FakeTimer("pill"),
+        peek_volume_menu=FakePopup("vol_menu", True),
+        _app_mixer=FakePopup("mixer", True),
+        _is_fullscreen_game_active=lambda: game_active[0],
+        isVisible=lambda: visible[0],
+        show=lambda: (visible.__setitem__(0, True), events.append(("show",))),
+        hide=lambda: (visible.__setitem__(0, False), events.append(("hide",))),
+        _transition_to=lambda st, animate=True: (
+            setattr(dummy, "state", st),
+            events.append(("transition", st, animate)),
+        ),
+        _ensure_topmost=lambda: events.append(("topmost",)),
+    )
+
+    # Entering a fullscreen game collapses, stops timers, hides notch, blocks alerts/pill levels, and skips topmost.
+    window.DynamicNotchWindow._sync_game_mode(dummy)
+    assert dummy._hidden_for_game is True
+    assert visible[0] is False
+    assert dummy.state == window.NotchState.COLLAPSED
+    assert ("hide",) in events
+    assert ("topmost",) not in events
+    assert window.DynamicNotchWindow._alerts_allowed(dummy) is False
+    assert window.DynamicNotchWindow._can_show_pill_level(dummy) is False
+
+    # Exiting the fullscreen game restores visibility and re-asserts topmost.
+    events.clear()
+    game_active[0] = False
+    window.DynamicNotchWindow._sync_game_mode(dummy)
+    assert dummy._hidden_for_game is False
+    assert visible[0] is True
+    assert ("show",) in events
+    assert ("topmost",) in events
+    assert window.DynamicNotchWindow._alerts_allowed(dummy) is True
+    assert window.DynamicNotchWindow._can_show_pill_level(dummy) is True
 
 
 def test_diagnostics_logs_poppy_hierarchy_and_redacts_tool_fields(monkeypatch):
