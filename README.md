@@ -1,6 +1,27 @@
 # Poppy
 
+[![Latest release](https://img.shields.io/github/v/release/antaripnandi/poppy)](https://github.com/antaripnandi/poppy/releases/latest)
+[![Windows 10 and 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)](#install)
+[![MIT license](https://img.shields.io/badge/License-MIT-555)](LICENSE)
+
 Poppy is a Windows desktop utility that puts a media player, system controls, and everyday tools in a notch at the top of your screen. Hover for the compact player or click to open a dashboard with your music, notes, files, and system stats.
+
+**[Download for Windows](https://github.com/antaripnandi/poppy/releases/latest)**
+
+![Poppy Home dashboard with music, system controls, notes, and staged files](website/assets/app-home.webp)
+
+<details>
+<summary>More screenshots</summary>
+
+### Music and synced lyrics
+
+![Poppy Music tab with playback controls and synced lyrics](website/assets/app-music-lyrics.webp)
+
+### Shelf and pinned screenshots
+
+![Poppy Shelf and a floating pinned screenshot on the Windows desktop](website/assets/feature-shelf-poster.webp)
+
+</details>
 
 ## What you can do
 
@@ -31,7 +52,7 @@ Close any running copy from the tray before installing. You can install a newer 
 
 ### Make it yours
 
-Choose from nine layouts, light or dark mode, and several color palettes under **Settings → Appearance**. Set the pill or notch shape, size, display, and hover-player color. Reorder the Home cards separately for each layout.
+Choose light or dark mode and a color palette under **Settings → Appearance**. Set the pill or notch shape, size, display, and hover-player color. Reorder the Home cards in the layout preview.
 
 Under **Settings → Tools**, choose which tabs are visible and which optional features are enabled. Search Settings with **Ctrl + F**, and click **Done** to save. Turn on **Launch at login** if you want Poppy to start with Windows.
 
