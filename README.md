@@ -2,7 +2,7 @@
 
 <br />
 
-<img src="assets/branding/poppy-icon-dark-squircle.png" alt="Poppy icon" width="140" />
+<img src="website/assets/poppy.png" alt="Poppy icon" width="140" />
 
 <h1>Poppy</h1>
 
