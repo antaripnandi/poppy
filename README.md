@@ -1,4 +1,10 @@
-# Poppy
+<div align="center">
+
+<br />
+
+<img src="assets/branding/poppy-icon-dark-squircle.png" alt="Poppy icon" width="140" />
+
+<h1>Poppy</h1>
 
 [![Latest release](https://img.shields.io/github/v/release/antaripnandi/poppy)](https://github.com/antaripnandi/poppy/releases/latest)
 [![Windows 10 and 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)](#install)
@@ -7,6 +13,10 @@
 Poppy is a Windows desktop utility that puts a media player, system controls, and everyday tools in a notch at the top of your screen. Hover for the compact player or click to open a dashboard with your music, notes, files, and system stats.
 
 **[Download for Windows](https://github.com/antaripnandi/poppy/releases/latest)**
+
+<br />
+
+</div>
 
 ![Poppy Home dashboard with music, system controls, notes, and staged files](website/assets/app-home.webp)
 
