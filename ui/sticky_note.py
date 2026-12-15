@@ -10,9 +10,9 @@ import json
 import uuid
 
 from PySide6.QtCore import Qt, QPoint, Signal, QTimer, QRectF
-from PySide6.QtGui import QPixmap, QPainter, QGuiApplication, QRegion
+from PySide6.QtGui import QColor, QPainterPath, QPixmap, QPainter, QGuiApplication, QRegion
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QTextEdit, QLabel,
+    QWidget, QVBoxLayout, QHBoxLayout, QTextEdit, QLabel, QPushButton,
     QSizeGrip, QFrame, QApplication
 )
 
@@ -447,6 +447,12 @@ class ImageCanvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
+        # Clip the image itself so bright pixels follow the lower corners.
+        bounds = QPainterPath()
+        bounds.addRoundedRect(QRectF(self.rect()).adjusted(0, -12, 0, 0), 12, 12)
+        painter.setClipPath(bounds)
+        painter.fillRect(self.rect(), QColor("#171719"))
+
         if not self._pixmap or self._pixmap.isNull():
             return
 
@@ -533,6 +539,7 @@ class FloatingStickyImage(QWidget):
     Supports mouse-wheel zooming, interactive panning, and maximize/fullscreen toggle.
     """
     closed = Signal(object)
+    _toolbar_height = 40
 
     def __init__(self, image_path: str, parent=None):
         super().__init__(None)
@@ -550,129 +557,80 @@ class FloatingStickyImage(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
-        # Scale initial window to wrap screenshot aspect ratio cleanly without massive black borders
-        if not self._pixmap.isNull():
-            orig_w = self._pixmap.width()
-            orig_h = self._pixmap.height()
-            aspect = orig_h / max(1, orig_w)
-            chrome_h = 30 + 20 + 8  # header (30px) + footer (20px) + margins (8px)
-            w = max(320, min(750, orig_w))
-            content_h = int(w * aspect)
-            h = max(70, min(650, content_h + chrome_h))
-        else:
-            w, h = 320, 240
+        self.setWindowTitle("Pinned Screenshot")
         self._init_ui()
         self._resize_border = _ImageResizeBorder(self)
-        self.resize(w, h)
+        # The edge overlay also handles the bottom-right grip.
+        self.size_grip = self._resize_border
+        if self._pixmap.isNull():
+            self.resize(320, 240)
+        else:
+            fitted = self._pixmap.size()
+            fitted.scale(min(750, fitted.width()), 650 - self._toolbar_height,
+                         Qt.AspectRatioMode.KeepAspectRatio)
+            self.resize(max(320, fitted.width()), max(32, fitted.height()) + self._toolbar_height)
         self._resize_border.setGeometry(self.rect())
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-
-        self.container = QFrame(self)
-        self.container.setObjectName("imageContainer")
-        set_widget_style(self.container, """
-            QFrame#imageContainer {
-                background-color: #12151c;
-                border: 1px solid rgba(255, 255, 255, 0.15);
-                border-radius: 12px;
-            }
-        """)
-        c_layout = QVBoxLayout(self.container)
-        c_layout.setContentsMargins(0, 0, 0, 0)
-        c_layout.setSpacing(0)
-
-        # Header Bar
-        self.header = QWidget(self)
-        self.header.setFixedHeight(30)
+        self.header = QFrame(self)
+        self.header.setFixedHeight(self._toolbar_height)
+        self.header.setObjectName("imageToolbar")
         set_widget_style(self.header, """
-            QWidget {
-                background: #181d27;
-                border-top-left-radius: 11px;
-                border-top-right-radius: 11px;
-                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-            }
-            QPushButton {
-                background: transparent;
+            QFrame#imageToolbar {
+                background: #171719;
                 border: none;
-                border-radius: 4px;
-                color: #94a3b8;
-                font-size: 11px;
-                padding: 1px;
-            }
-            QPushButton:hover {
-                background: rgba(255, 255, 255, 0.1);
-                color: #ffffff;
+                border-top-left-radius: 12px;
+                border-top-right-radius: 12px;
             }
         """)
-        h_layout = QHBoxLayout(self.header)
-        h_layout.setContentsMargins(10, 0, 6, 0)
-        h_layout.setSpacing(4)
-
         self.header.mousePressEvent = self._start_drag
-        self.header.mouseDoubleClickEvent = lambda e: self.toggle_maximize()
+        self.header.mouseDoubleClickEvent = lambda event: self.toggle_maximize()
+        toolbar = QHBoxLayout(self.header)
+        toolbar.setContentsMargins(10, 4, 10, 0)
+        toolbar.setSpacing(3)
+        layout.addWidget(self.header)
+        self.canvas = ImageCanvas(self._pixmap, self)
+        self.canvas.setMinimumHeight(32)
+        layout.addWidget(self.canvas, 1)
 
-        lbl = QLabel("Pinned Screenshot", self)
-        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        set_widget_style(lbl, "font-size: 11px; font-weight: 600; color: #e2e8f0; background: transparent; border: none;")
-        h_layout.addWidget(lbl)
-        h_layout.addStretch()
+        def button(icon, label, action):
+            control = IconButton(icon, label, self.header, size=28, font_size=13, is_fluent=True)
+            control.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            control.clicked.connect(action)
+            toolbar.addWidget(control)
+            return control
 
-        # Zoom Controls
-        btn_zoom_out = IconButton(Icons.ZOOM_OUT, "Zoom Out (Wheel Down)", parent=self, size=20, font_size=10, is_fluent=True)
-        btn_zoom_out.clicked.connect(lambda: self.canvas.zoom_out())
-        h_layout.addWidget(btn_zoom_out)
-
-        btn_zoom_in = IconButton(Icons.ZOOM_IN, "Zoom In (Wheel Up)", parent=self, size=20, font_size=10, is_fluent=True)
-        btn_zoom_in.clicked.connect(lambda: self.canvas.zoom_in())
-        h_layout.addWidget(btn_zoom_in)
-
-        self.btn_maximize = IconButton(Icons.MAXIMIZE, "Maximize / Fullscreen", parent=self, size=20, font_size=10, is_fluent=True)
-        self.btn_maximize.clicked.connect(self.toggle_maximize)
-        h_layout.addWidget(self.btn_maximize)
-
-        self.btn_img_pin = IconButton(Icons.PIN, "Always on Top (Toggle)", parent=self, size=20, font_size=10, is_fluent=True)
-        self.btn_img_pin.clicked.connect(self.toggle_pin)
-        h_layout.addWidget(self.btn_img_pin)
-
-        btn_copy = IconButton(Icons.COPY, "Copy Image", parent=self, size=20, font_size=10, is_fluent=True)
-        btn_copy.clicked.connect(self.copy_image)
-        h_layout.addWidget(btn_copy)
-
-        btn_close = IconButton(Icons.CLOSE, "Close", parent=self, size=20, font_size=10, is_fluent=True)
-        btn_close.clicked.connect(self.close)
-        h_layout.addWidget(btn_close)
-        c_layout.addWidget(self.header)
-
-        # Image Canvas (Zoomable, Pannable, Fill Viewport)
-        self.canvas = ImageCanvas(self._pixmap, parent=self)
-        self.canvas.setMinimumHeight(24)
+        button(Icons.ZOOM_OUT, "Zoom out", self.canvas.zoom_out)
+        self.lbl_info = QPushButton("100%", self.header)
+        self.lbl_info.setFixedSize(52, 28)
+        self.lbl_info.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lbl_info.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.lbl_info.setAccessibleName("Reset zoom to fit")
+        self.lbl_info.setToolTip(
+            f"{self._pixmap.width()} × {self._pixmap.height()} px\nClick to fit · Scroll to zoom"
+        )
+        set_widget_style(self.lbl_info, """
+            QPushButton { background: transparent; border: none; border-radius: 7px;
+                          padding: 0; color: #ededee; font: 12px "Segoe UI"; }
+            QPushButton:hover, QPushButton:focus { background: #343437; }
+        """)
+        self.lbl_info.clicked.connect(self.canvas.reset_zoom)
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
-        c_layout.addWidget(self.canvas, stretch=1)
-
-        # Bottom footer with size grip
-        footer = QHBoxLayout()
-        footer.setContentsMargins(10, 0, 4, 4)
-        orig_dims = f"{self._pixmap.width()}×{self._pixmap.height()}" if not self._pixmap.isNull() else ""
-        self.lbl_info = QLabel(f"{orig_dims} · 100%", self)
-        set_widget_style(self.lbl_info, "font-size: 11px; color: #a7b2bf; background: transparent; border: none;")
-        footer.addWidget(self.lbl_info)
-        footer.addStretch()
-
-        self.size_grip = QSizeGrip(self)
-        self.size_grip.setFixedSize(14, 14)
-        set_widget_style(self.size_grip, "background: transparent;")
-        footer.addWidget(self.size_grip)
-        c_layout.addLayout(footer)
-
-        layout.addWidget(self.container)
+        toolbar.addWidget(self.lbl_info)
+        button(Icons.ZOOM_IN, "Zoom in", self.canvas.zoom_in)
+        toolbar.addStretch()
+        self.btn_img_pin = button(Icons.PIN, "Always on top", self.toggle_pin)
+        self.btn_img_pin.setCheckable(True)
+        self.btn_img_pin.setChecked(self.is_pinned)
+        button(Icons.COPY, "Copy image", self.copy_image)
+        self.btn_maximize = button(Icons.MAXIMIZE, "Maximize / Fullscreen", self.toggle_maximize)
+        button(Icons.CLOSE, "Close", self.close)
 
     def _on_zoom_changed(self, zoom: float):
-        orig_dims = f"{self._pixmap.width()}×{self._pixmap.height()}" if not self._pixmap.isNull() else ""
-        pct = int(zoom * 100)
-        self.lbl_info.setText(f"{orig_dims} · {pct}% (Wheel to zoom)")
+        self.lbl_info.setText(f"{zoom:.0%}")
 
     def resizeEvent(self, event):
         self._resize_border.setGeometry(self.rect())
@@ -706,11 +664,11 @@ class FloatingStickyImage(QWidget):
             self.btn_maximize.setText(Icons.RESTORE)
             self.btn_maximize.setToolTip("Restore Window")
         self._resize_border.setVisible(not self._is_maximized)
-        self.size_grip.setVisible(not self._is_maximized)
         self.canvas.reset_zoom()
 
     def toggle_pin(self):
         self.is_pinned = not self.is_pinned
+        self.btn_img_pin.setChecked(self.is_pinned)
         self.btn_img_pin.setText(Icons.PIN if self.is_pinned else Icons.UNPIN)
         try:
             import ctypes
