@@ -274,7 +274,7 @@ def _point_at_control(window, element, item, kind, cancel):
     return False
 
 
-def click_control(window, label, cancel, *, approved=None, focus=False, pointer=None):
+def click_control(window, label, cancel, *, approved=None, focus=False, pointer=None, expected=None):
     """Invoke a uniquely named control or focus a verified editable field."""
     matches = []
     normalize = lambda value: " ".join(re.findall(r"[^\W_]+", value.casefold()))
@@ -307,6 +307,8 @@ def click_control(window, label, cancel, *, approved=None, focus=False, pointer=
         if not matches:
             return {"error": "control_lookup_limited" if not complete else "control_not_found"}, None
         element, item = matches[0]
+        if expected is not None and item != expected:
+            return {"error": "control_changed"}, None
         evidence = window, item["label"], item["role"], tuple(item["bounds"])
         if pointer == "click":
             evidence += (pointer,)

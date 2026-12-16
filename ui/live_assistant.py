@@ -89,7 +89,7 @@ _MAX_DESKTOP_ROUNDS = 10
 _MAX_PLAN_ACTIONS = 24
 _RECENT_CALLS = 256
 _GOOGLE_SEARCH_COOLDOWN = 300
-_UI_AUTOMATION_TOOLS = frozenset({"read_window", "act_in_app", "confirm_click", "press_enter", "tab_action",
+_UI_AUTOMATION_TOOLS = frozenset({"run_desktop_task", "read_window", "act_in_app", "confirm_click", "press_enter", "tab_action",
                                   "list_browser_tabs", "switch_browser_tab", "insert_text", "revise_text", "undo_edit"})
 _AVATAR_CORNERS = {"top-left": "Top left", "top-right": "Top right",
                    "bottom-left": "Bottom left", "bottom-right": "Bottom right"}
@@ -507,11 +507,7 @@ class LiveAssistant(QObject):
             self._agent_backend = str(agent_cfg.get("backend") or "agy")
             self._agent_model = str(agent_cfg.get("model") or "gemini-4-hydrogen-low")
             self._agent_effort = str(agent_cfg.get("effort") or "low")
-            try:
-                cli_ok = desktop.detect_agent_cli(self._agent_backend) is not None
-            except TypeError:
-                cli_ok = desktop.detect_agent_cli() is not None
-            self._agent_primary = bool(agent_cfg.get("primary", False)) and cli_ok
+            self._agent_primary = self._app_control and bool(agent_cfg.get("primary", False))
         else:
             self._agent_primary = False
         self._agent_has_turn = False
@@ -921,6 +917,10 @@ class LiveAssistant(QObject):
             return
         now = time.monotonic()
         for job in tuple(self._jobs.values()):
+            if (job.name == "run_desktop_task" and not job.cancelled.is_set()
+                    and native._user32().GetAsyncKeyState(0x1B) < 0):
+                job.cancelled.set()
+                self._result(job, {"error": "cancelled", "do_not_retry": True})
             if now >= job.deadline and not job.cancelled.is_set():
                 job.cancelled.set()
                 online = job.name in {"search_web", "extract_page", "get_weather"}
@@ -975,7 +975,7 @@ class LiveAssistant(QObject):
                                      "scroll_window", "media_playback", "close_window", "move_pointer",
                                      "confirm_recycle", "look_at_screen", "system_volume", "system_brightness",
                                      "sticky_note", "clean_copied_link", "act_in_app", "confirm_click", "press_enter",
-                                     "tab_action"}
+                                     "tab_action", "run_desktop_task"}
             effect = ("edit" if call.name in {"insert_text", "revise_text", "undo_edit"} else
                       call.name if call.name == "look_at_screen" else
                       (call.name, call.args["operation"]) if call.name == "tab_action" else request)
@@ -1458,7 +1458,7 @@ class LiveAssistant(QObject):
             self._result(call, {"scroll_dispatched": dispatched, "verified": False})
             return
         self._status(
-            "Working on screen" if (name == "run_desktop_task" and getattr(self, "_api_key", ""))
+            "Working on screen (Esc to stop)" if (name == "run_desktop_task" and getattr(self, "_api_key", ""))
             else f"Working ({self._agent_model})" if name == "run_desktop_task"
             else "Searching" if name in {"search_web", "extract_page", "get_weather", "find_file"}
             else "Working"
@@ -1480,6 +1480,11 @@ class LiveAssistant(QObject):
             self._jobs.pop(call.id)
             self._result(call, {"error": "requested_destination_not_focused"})
             return
+        if name == "run_desktop_task" and self._api_key:
+            # Ground delegated actions in the user's words, never a model-expanded instruction.
+            spoken = self._plan.speech if self._plan else self._speech
+            if spoken.strip():
+                call.args = {"task": spoken.strip()[:600]}
         research = self._research
         urls = set(self._pending_urls)
         required_editor = self._plan.editor_target if self._plan is not None else None
@@ -1625,6 +1630,8 @@ class LiveAssistant(QObject):
                     capture_fn=lambda: self._capture_screen_blocking(cancel),
                     media_manager=getattr(getattr(self, "_notch", None), "media_manager", None),
                 )
+                if res.get("error"):
+                    res["do_not_retry"] = True
                 return res, None
             res = desktop.run_agent_task(
                 args["task"], cancel, backend=self._agent_backend, model=self._agent_model,
@@ -1894,7 +1901,7 @@ class LiveAssistant(QObject):
                     screen = next((s for s in QGuiApplication.screens() if s.name().casefold() == device.casefold()), None)
                 except Exception:
                     screen = None
-            if screen is None:
+            if screen is None and not fg:
                 screen = QGuiApplication.primaryScreen()
             if screen is None:
                 box["result"] = (b"", None)
@@ -1903,15 +1910,16 @@ class LiveAssistant(QObject):
             if image.isNull():
                 box["result"] = (b"", None)
                 return
-            if bounds is None:
-                geom = screen.geometry()
-                bounds = (geom.x(), geom.y(), geom.x() + geom.width(), geom.y() + geom.height())
-            if image.width() > 1280:
-                image = image.scaledToWidth(1280, Qt.TransformationMode.SmoothTransformation)
+            if bounds is None or foreground_window() != fg:
+                box["result"] = (b"", None)
+                return
+            if image.width() > 1920 or image.height() > 1920:
+                image = image.scaled(1920, 1920, Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation)
             ba = QByteArray()
             buf = QBuffer(ba)
             buf.open(QIODevice.OpenModeFlag.WriteOnly)
-            if not image.save(buf, "JPEG", 78):
+            if not image.save(buf, "JPEG", 90):
                 box["result"] = (b"", None)
                 return
             box["result"] = (bytes(ba), bounds)

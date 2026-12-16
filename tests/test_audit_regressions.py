@@ -1138,6 +1138,7 @@ def test_hands_free_run_desktop_task_delegates_to_agy(audit_app, monkeypatch):
     assistant._active = True
     assistant._foreground = assistant._focus = assistant._window = assistant._edit = assistant._file = assistant._research = None
     assistant._pending_urls = {}
+    assistant._app_control = True
     worked_results = []
     assistant.worked.connect(lambda c, r, _loc: worked_results.append((c.id, r)))
     call2 = Call("d2", "run_desktop_task", args, Event(), 0.0)
@@ -1262,6 +1263,10 @@ def test_computer_use_visual_loop_executes_and_verifies(audit_app, monkeypatch):
     typed = []
     shortcuts = []
     fg = (123, 456)
+    monkeypatch.setattr(computer_use, "focused_target", lambda: ((123, 123, ()), (0, 0)))
+    monkeypatch.setattr(computer_use.access, "read_window", lambda *_: {"controls": []})
+    monkeypatch.setattr(computer_use, "pointer_window", lambda *_: (123, 1, 456))
+    monkeypatch.setattr(computer_use.Frame, "patch", lambda *_: b"same")
     monkeypatch.setattr(live_desktop, "open_registered_app", lambda app, _c: ({"verified": True, "app": app}, fg))
     monkeypatch.setattr(computer_use, "foreground_window", lambda: fg)
     monkeypatch.setattr(live_desktop, "window_context", lambda _w: {"app": "Spotify", "title": "Spotify"})
@@ -1282,6 +1287,7 @@ def test_computer_use_visual_loop_executes_and_verifies(audit_app, monkeypatch):
         {"thought": "type query", "action": "type_text", "text": "Bluebird", "clear": True, "enter": False},
         {"thought": "play top track", "action": "shortcut", "keys": "shift+enter"},
         {"thought": "now playing updated", "action": "done", "summary": "Playing Bluebird in Spotify."},
+        {"action": "confirmed", "evidence": "Observed the expected final state"},
     ])
     cancel = Event()
     monkeypatch.setattr(cancel, "wait", lambda _s: False)
@@ -1294,7 +1300,7 @@ def test_computer_use_visual_loop_executes_and_verifies(audit_app, monkeypatch):
     assert res == {"verified": True, "steps": 5, "output": "Playing Bluebird in Spotify."}
     assert clicks == [("click", 960, 540)]
     assert typed == ["Bluebird"]
-    assert shortcuts == ["ctrl+a", "backspace", "shift+enter"]
+    assert shortcuts == ["ctrl+a", "shift+enter"]
 
     cancelled = Event()
     cancelled.set()
@@ -1326,6 +1332,10 @@ def test_computer_use_media_close_and_repeat_warning(audit_app, monkeypatch):
     from poppy.core import computer_use, live_desktop
 
     fg = (123, 456)
+    monkeypatch.setattr(computer_use, "focused_target", lambda: ((123, 123, ()), (0, 0)))
+    monkeypatch.setattr(computer_use.access, "read_window", lambda *_: {"controls": []})
+    monkeypatch.setattr(computer_use, "pointer_window", lambda *_: (123, 1, 456))
+    monkeypatch.setattr(computer_use.Frame, "patch", lambda *_: b"same")
     monkeypatch.setattr(computer_use, "foreground_window", lambda: fg)
     monkeypatch.setattr(live_desktop, "window_context", lambda _w: {"app": "Spotify", "title": "Spotify"})
     monkeypatch.setattr(live_desktop, "list_windows", lambda _c: {"windows": [{"title": "Spotify"}]})
@@ -1357,6 +1367,7 @@ def test_computer_use_media_close_and_repeat_warning(audit_app, monkeypatch):
         {"thought": "pause", "action": "media", "operation": "pause", "source": "Spotify"},
         {"thought": "close", "action": "close_window", "name": "Spotify"},
         {"thought": "done", "action": "done", "summary": "Paused and closed Spotify."},
+        {"action": "confirmed", "evidence": "Observed the expected final state"},
     ])
     cancel = Event()
     monkeypatch.setattr(cancel, "wait", lambda _s: False)

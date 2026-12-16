@@ -88,7 +88,7 @@ TOOLS = {
     ),
     "run_desktop_task": Tool(
         "Delegate any desktop, app, media/Spotify, browser, clicking, typing, file, or multi-step task "
-        "directly to Poppy's autonomous local AI agent (agy CLI) to execute end-to-end.",
+        "using Windows accessibility and screenshots of the active display.",
         (("task", 600),),
     ),
     "save_recipe": Tool("Save the most recent multi-step desktop workflow under a short name for quick replay.",
@@ -137,7 +137,7 @@ _ENUM_FIELDS = {("look_at_screen", "target"): ["window", "display"],
                 ("scroll_window", "direction"): ["up", "down", "same"],
                 ("switch_agent_model", "backend"): ["auto", "agy", "gemini", "claude", "live"],
                 ("switch_agent_model", "effort"): ["low", "medium", "high"]}
-APP_CONTROL = frozenset({"act_in_app", "click_visual", "press_shortcut", "confirm_click", "press_enter", "tab_action"})
+APP_CONTROL = frozenset({"run_desktop_task", "act_in_app", "click_visual", "press_shortcut", "confirm_click", "press_enter", "tab_action"})
 CONFIRM_TOOLS = frozenset({"confirm_click", "confirm_recycle", "confirm_agent_task"})
 PLAN_MAX_STEPS = 8
 
