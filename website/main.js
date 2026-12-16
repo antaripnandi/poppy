@@ -13,6 +13,13 @@ gsap.registerPlugin(ScrollTrigger);
 
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
+const siteHeader = document.querySelector(".site-header");
+if (siteHeader) {
+  const syncHeader = () => siteHeader.toggleAttribute("data-scrolled", window.scrollY > 24);
+  window.addEventListener("scroll", syncHeader, { passive: true });
+  syncHeader();
+}
+
 // ---------------------------------------------------------------------------
 // 41-Second Full Walkthrough (#tour)
 // ---------------------------------------------------------------------------
@@ -350,6 +357,15 @@ if (!reducedMotion.matches) {
   });
   gsap.ticker.lagSmoothing(0);
 
+  for (const link of document.querySelectorAll('.site-header a[href^="#"]')) {
+    link.addEventListener("click", (event) => {
+      const target = document.querySelector(link.getAttribute("href"));
+      if (!target) return;
+      event.preventDefault();
+      lenis.scrollTo(target, { offset: -(document.querySelector(".site-header")?.offsetHeight ?? 64) });
+    });
+  }
+
   const mm = gsap.matchMedia();
   mm.add("(min-width: 651px) and (prefers-reduced-motion: no-preference)", () => {
     for (const stage of stages) {
@@ -431,13 +447,15 @@ if (!reducedMotion.matches) {
     idleTimer = setTimeout(() => {
       let bestTargetY = null;
       let bestDistance = Infinity;
+      const headerHeight = document.querySelector(".site-header")?.offsetHeight ?? 0;
       for (const dwell of dwells) {
         const rect = dwell.getBoundingClientRect();
-        if (rect.top >= -150 && rect.top <= 150) {
-          const dist = Math.abs(rect.top);
+        const offsetTop = rect.top - headerHeight;
+        if (offsetTop >= -150 && offsetTop <= 150) {
+          const dist = Math.abs(offsetTop);
           if (dist > 12 && dist < bestDistance) {
             bestDistance = dist;
-            bestTargetY = window.scrollY + rect.top;
+            bestTargetY = window.scrollY + offsetTop;
           }
         }
       }
